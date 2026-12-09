@@ -1,0 +1,54 @@
+# Shared Control Plane configuration.
+# Development mode is for local testing only.
+
+mode: development
+
+agent:
+  source_ips:
+    - 127.0.0.1
+
+auth:
+  http_bind: "127.0.0.1:8448"
+  token_ttl_seconds: 3600
+  refresh_ttl_days: 30
+  throttle_duration_seconds: 900
+
+  freeze_on:
+    - inference_total_cap_exceeded
+    - inference_daily_cap_exceeded
+    - cumulative_exposure_exceeded
+    - resource_ceiling_breach_sustained
+
+  throttle_on:
+    - rate_limit_exceeded
+    - repeated_denied_requests
+    - novel_domain_burst
+
+inference:
+  daily_usd: 40
+  total_usd: 600
+  requests_per_minute: 30
+  max_concurrent: 4
+
+research:
+  fetches_per_hour: 60
+  fetches_per_day: 500
+  novel_domains_per_hour: 20
+  searches_per_day: 100
+
+capability:
+  requests_per_day: 5
+
+package:
+  requests_per_hour: 200
+  requests_per_day: 800
+  novel_packages_per_hour: 30
+  artifacts_per_hour: 200
+
+git:
+  ops_per_hour: 120
+
+storage:
+  backend: local
+
+resources: {}

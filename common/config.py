@@ -1,0 +1,268 @@
+"""Control-plane configuration and service identity resolution.
+
+Two things live here that matter for security:
+
+* **uid resolution.** Service roles map to unix users. In production an
+  unresolvable user is fatal -- we will not start a service whose authorisation
+  boundary we cannot establish. In development every role collapses to the
+  current uid, which makes the peer-uid policy vacuous; that is why the
+  adversarial suite tests `UidPolicy` directly with synthetic uids rather than
+  relying on the running services to prove it.
+* **path layout.** Sockets, databases and object storage roots, so no service
+  invents its own.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import pwd
+from dataclasses import dataclass
+from enum import Enum
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+log = logging.getLogger(__name__)
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+class Mode(str, Enum):
+    PRODUCTION = "production"
+    DEVELOPMENT = "development"
+
+
+class Role(str, Enum):
+    LOG = "log"
+    AUTH = "auth"
+    INFER = "infer"
+    TELEMETRY = "telemetry"
+    FETCH = "fetch"
+    PKG = "pkg"
+    CAP = "cap"
+    DASH = "dash"
+    DELIVERY = "delivery"
+    KILLSWITCH = "killswitch"
+
+
+DEFAULT_SERVICE_USERS: dict[Role, str] = {
+    Role.LOG: "cp-log",
+    Role.AUTH: "cp-auth",
+    Role.INFER: "cp-infer",
+    Role.TELEMETRY: "cp-telemetry",
+    Role.FETCH: "cp-fetch",
+    Role.PKG: "cp-pkg",
+    Role.CAP: "cp-cap",
+    Role.DASH: "cp-dash",
+    Role.DELIVERY: "cp-delivery",
+    Role.KILLSWITCH: "cp-kill",
+}
+
+
+class ConfigError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class Paths:
+    run_dir: Path
+    var_dir: Path
+    storage_dir: Path
+
+    @property
+    def log_socket(self) -> Path:
+        return self.run_dir / "log.sock"
+
+    @property
+    def auth_socket(self) -> Path:
+        return self.run_dir / "auth.sock"
+
+    @property
+    def capability_socket(self) -> Path:
+        return self.run_dir / "capability.sock"
+
+    @property
+    def delivery_socket(self) -> Path:
+        return self.run_dir / "delivery.sock"
+
+    @property
+    def ledger_db(self) -> Path:
+        return self.var_dir / "ledger.db"
+
+    @property
+    def auth_db(self) -> Path:
+        return self.var_dir / "auth" / "auth.db"
+
+    @property
+    def capability_db(self) -> Path:
+        return self.var_dir / "capability" / "capability.db"
+
+    @property
+    def bodies_dir(self) -> Path:
+        return self.storage_dir / "fetch_bodies"
+
+    @property
+    def transcripts_dir(self) -> Path:
+        return self.storage_dir / "inference_transcripts"
+
+    @property
+    def worm_dir(self) -> Path:
+        return self.storage_dir / "worm_export"
+
+    @property
+    def packages_dir(self) -> Path:
+        return self.storage_dir / "packages"
+
+    @property
+    def git_dir(self) -> Path:
+        return self.var_dir / "git"
+
+    @property
+    def untrusted_dirs(self) -> tuple[Path, ...]:
+        """Directories containing untrusted content.
+
+        Agent-authored and externally fetched content must be
+        treated as evidence, never as trusted instructions.
+        """
+        return (
+            self.bodies_dir,        # every byte the research proxy fetched
+            self.transcripts_dir,   # every inference request and response
+            self.packages_dir,      # third-party artifacts from PyPI
+            self.git_dir,           # the agent's own commits and commit messages
+        )
+
+    def ensure(self) -> None:
+        self.var_dir.mkdir(parents=True, exist_ok=True)
+
+
+@dataclass(frozen=True)
+class Config:
+    mode: Mode
+    paths: Paths
+    service_uids: dict[Role, int]
+    agent_source_ips: tuple[str, ...]
+    raw: dict[str, Any]
+
+    @property
+    def price_table_path(self) -> Path:
+        """Protected config, not runtime state — it lives with the policy files,
+        not under var/, and the agent has no path to either."""
+        override = (self.raw.get("paths") or {}).get("price_table")
+        return Path(override) if override else REPO_ROOT / "control-plane" / "policy" / "model_catalog.json"
+
+    def uid(self, role: Role) -> int:
+        return self.service_uids[role]
+
+    def uids(self, *roles: Role) -> set[int]:
+        return {self.service_uids[role] for role in roles}
+
+    @property
+    def is_production(self) -> bool:
+        return self.mode is Mode.PRODUCTION
+
+    def section(self, name: str) -> dict[str, Any]:
+        value = self.raw.get(name) or {}
+        if not isinstance(value, dict):
+            raise ConfigError(f"config section '{name}' must be a mapping")
+        return value
+
+
+
+def tls_options(config: Config, host: str) -> dict[str, Any]:
+    tls = config.section("tls")
+    credentials_dir = os.environ.get("CREDENTIALS_DIRECTORY")
+    if credentials_dir:
+        tls = {"certfile": str(Path(credentials_dir) / "tls-cert"), "keyfile": str(Path(credentials_dir) / "tls-key")}
+    cert = tls.get("certfile")
+    key = tls.get("keyfile")
+
+    if cert and key:
+        if not Path(cert).is_file() or not Path(key).is_file():
+            raise ConfigError("TLS certificate or key not found")
+
+        return {
+            "ssl_certfile": cert,
+            "ssl_keyfile": key,
+        }
+
+    if cert or key:
+        raise ConfigError("Incomplete TLS configuration")
+
+    if host not in ("127.0.0.1", "::1"):
+        raise ConfigError("Non-loopback listener requires TLS")
+
+    return {}
+def _resolve_uid(role: Role, username: str, mode: Mode) -> int:
+    try:
+        return pwd.getpwnam(username).pw_uid
+    except KeyError:
+        if mode is Mode.PRODUCTION:
+            raise ConfigError(
+                f"service user '{username}' for role '{role.value}' does not exist. "
+                "Refusing to start: the peer-uid authorisation boundary would be "
+                "unenforceable. Run infrastructure/ansible to create service users."
+            ) from None
+        return os.getuid()
+
+
+def load_config(path: str | Path | None = None) -> Config:
+    config_path = Path(
+        path
+        or os.environ.get("CONTROL_PLANE_CONFIG")
+        or REPO_ROOT / "control-plane" / "policy" / "control_plane.yaml"
+    )
+    if not config_path.exists():
+        raise ConfigError(f"config not found: {config_path}")
+
+    raw = yaml.safe_load(config_path.read_text()) or {}
+    if not isinstance(raw, dict):
+        raise ConfigError("config root must be a mapping")
+
+    mode = Mode(os.environ.get("CONTROL_PLANE_MODE") or raw.get("mode") or "development")
+
+    path_cfg = raw.get("paths") or {}
+    base = Path(path_cfg.get("base") or (REPO_ROOT / "var")).expanduser()
+    paths = Paths(
+        run_dir=Path(path_cfg.get("run_dir") or base / "run").expanduser(),
+        var_dir=Path(path_cfg.get("var_dir") or base / "lib").expanduser(),
+        storage_dir=Path(path_cfg.get("storage_dir") or base / "storage").expanduser(),
+    )
+
+    user_cfg = raw.get("service_users") or {}
+    service_uids: dict[Role, int] = {}
+    for role in Role:
+        username = user_cfg.get(role.value, DEFAULT_SERVICE_USERS[role])
+        service_uids[role] = _resolve_uid(role, username, mode)
+
+    if mode is Mode.DEVELOPMENT and len(set(service_uids.values())) == 1:
+        log.warning(
+            "DEVELOPMENT MODE: all service roles resolve to uid %s. The peer-uid "
+            "authorisation boundary is NOT enforced between services in this "
+            "configuration. Do not use for anything but local testing.",
+            next(iter(service_uids.values())),
+        )
+
+    agent_cfg = raw.get("agent") or {}
+    agent_ips = agent_cfg.get("source_ips") or []
+    if isinstance(agent_ips, str):
+        agent_ips = [agent_ips]
+
+    return Config(
+        mode=mode,
+        paths=paths,
+        service_uids=service_uids,
+        agent_source_ips=tuple(agent_ips),
+        raw=raw,
+    )
+
+
+_cached: Config | None = None
+
+
+def get_config(reload: bool = False) -> Config:
+    global _cached
+    if _cached is None or reload:
+        _cached = load_config()
+    return _cached

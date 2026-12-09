@@ -1,0 +1,1533 @@
+"""Authority store (cp-auth).
+
+The single place that knows what the agent is allowed to do right now: capability
+tokens, grants, freeze state, and every budget and rate meter. It holds no
+outward credential — the Anthropic key lives in the inference proxy, the search
+key in the research proxy — so compromising this store lets an attacker *grant*
+authority but not *exercise* it, and compromising a proxy steals one key but
+cannot widen what that key is permitted to spend.
+
+Callers are distinguished by unix peer uid (see `common/sockrpc.py`). Owner
+verbs are reachable only from the dashboard's uid; service verbs only from the
+proxies'. Nothing in a message body can change which set a caller falls into.
+"""
+
+from __future__ import annotations
+
+import math
+
+import hashlib
+import json
+import logging
+import re
+import secrets
+import sqlite3
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+from common.dbutil import connect, transaction, utc_now
+from .accounts import SCHEMA_STATEMENTS, validate_credential_binding
+from contextlib import nullcontext
+
+log = logging.getLogger(__name__)
+
+TOKEN_PREFIXES = {
+    "infer": "cpinf",
+    "fetch": "cpfch",
+    "cap": "cpcap",
+    "pkg": "cppkg",
+    "git": "cpgit",
+}
+REFRESH_PREFIX = "cprfr"
+
+STATE_ACTIVE = "ACTIVE"
+STATE_THROTTLED = "THROTTLED"
+STATE_FROZEN = "FROZEN"
+
+#: An open reservation older than this is assumed abandoned (proxy crashed
+#: mid-request) and stops counting against the budget. Must exceed the longest
+#: plausible inference request, or a slow-but-live request can be double-spent.
+RESERVATION_TTL_SECONDS = 900
+
+#: Capabilities the agent holds by default, governed by the config ceiling alone.
+#: Everything else REQUIRES an active grant — a capability with no grant and no
+#: entry here is denied outright, which is what makes the grant the thing that
+#: confers authority rather than a record that authority was discussed.
+STANDING_CAPABILITIES = frozenset({"infer", "fetch", "cap", "pkg", "git"})
+
+_WINDOW_RE = re.compile(r"^(\d+)([smhd])$")
+_WINDOW_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS tokens (
+    token_id    TEXT PRIMARY KEY,
+    token_hash  TEXT NOT NULL UNIQUE,
+    agent_id    TEXT NOT NULL,
+    capability  TEXT NOT NULL,
+    bound_ip    TEXT,
+    issued_at   TEXT NOT NULL,
+    expires_at  TEXT NOT NULL,
+    revoked_at  TEXT,
+    revoked_reason TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_tokens_cap ON tokens(capability, revoked_at);
+
+CREATE TABLE IF NOT EXISTS refresh_credentials (
+    cred_id    TEXT PRIMARY KEY,
+    cred_hash  TEXT NOT NULL UNIQUE,
+    agent_id   TEXT NOT NULL,
+    label      TEXT,
+    issued_at  TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    revoked_at TEXT,
+    revoked_reason TEXT
+);
+
+CREATE TABLE IF NOT EXISTS grants (
+    grant_id        TEXT PRIMARY KEY,
+    capability      TEXT NOT NULL,
+    experiment_id   TEXT,
+    request_id      INTEGER,
+    scope           TEXT NOT NULL DEFAULT '{}',
+    max_spend_usd   REAL,
+    max_invocations INTEGER,
+    invocations_used INTEGER NOT NULL DEFAULT 0,
+    created_at      TEXT NOT NULL,
+    expires_at      TEXT,
+    revoked_at      TEXT,
+    created_by      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_grants_cap ON grants(capability, revoked_at);
+
+-- Generic metered usage. One row per settled consumption event. Windows are
+-- computed by summing over a time range, so adding a 7d or lifetime horizon
+-- later needs no schema change and no backfill.
+CREATE TABLE IF NOT EXISTS usage_events (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    capability TEXT NOT NULL,
+    meter      TEXT NOT NULL,
+    amount     REAL NOT NULL,
+    ts         TEXT NOT NULL,
+    detail     TEXT,
+    -- Which grant this spend is charged against. NULL for standing
+    -- capabilities, which are governed by the config ceiling alone.
+    grant_id   TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_usage_grant ON usage_events(grant_id, meter);
+CREATE INDEX IF NOT EXISTS ix_usage ON usage_events(capability, meter, ts);
+
+-- Open reservations are counted as spent. This is what closes the
+-- check-then-use race: N concurrent requests cannot each observe the same
+-- remaining budget, because each one's reservation is committed before the
+-- next one reads.
+CREATE TABLE IF NOT EXISTS reservations (
+    reservation_id TEXT PRIMARY KEY,
+    capability     TEXT NOT NULL,
+    amount_usd     REAL NOT NULL,
+    settled_usd    REAL,
+    state          TEXT NOT NULL,
+    detail         TEXT,
+    created_at     TEXT NOT NULL,
+    settled_at     TEXT,
+    grant_id       TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_res_open ON reservations(capability, state, created_at);
+
+-- OWNER assertions that a specific commit was reviewed and is safe to restore
+-- to. Deliberately NOT inferred from the git remote: after a compromise the
+-- most recent commits are the suspect ones, so "restore latest" restores the
+-- attack. Recovery targets the last marked commit.
+CREATE TABLE IF NOT EXISTS trusted_commits (
+    sha        TEXT PRIMARY KEY,
+    ref        TEXT NOT NULL,
+    marked_at  TEXT NOT NULL,
+    marked_by  TEXT NOT NULL,
+    note       TEXT,
+    revoked_at TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_trusted_marked ON trusted_commits(marked_at DESC);
+
+CREATE TABLE IF NOT EXISTS system_state (
+    key        TEXT PRIMARY KEY,
+    value      TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    reason     TEXT
+);
+"""
+
+
+def parse_window(window: str) -> int | None:
+    """Return the window length in seconds, or None for 'total' (unbounded)."""
+    if window == "total":
+        return None
+    match = _WINDOW_RE.match(window)
+    if not match:
+        raise ValueError(f"bad window spec: {window!r}")
+    return int(match.group(1)) * _WINDOW_UNITS[match.group(2)]
+
+
+def _hash_secret(secret: str) -> str:
+    return hashlib.sha256(secret.encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True)
+class Limits:
+    """Caps for one capability, loaded from protected config.
+
+    `budgets` and `rates` are lists of (window, cap) so several horizons can
+    apply at once — the intended shape for Phase 2's per-action / 24h / 7d /
+    30d / lifetime money limits, exercised in Phase 1 on inference spend.
+    """
+
+    budgets: tuple[tuple[str, float], ...] = ()
+    rates: dict[str, tuple[tuple[str, float], ...]] | None = None
+    max_concurrent: int | None = None
+
+    def rate_specs(self, meter: str) -> tuple[tuple[str, float], ...]:
+        return (self.rates or {}).get(meter, ())
+
+
+def limits_from_config(raw: dict[str, Any]) -> dict[str, Limits]:
+    """Build the capability limit table from control_plane.yaml.
+
+    These are ceilings. The agent cannot raise them by any action; lowering them is
+    a config edit plus a service restart.
+    """
+    inference = raw.get("inference") or {}
+    research = raw.get("research") or {}
+    capability = raw.get("capability") or {}
+    package = raw.get("package") or {}
+    git = raw.get("git") or {}
+
+    return {
+        "infer": Limits(
+            budgets=(
+                ("24h", float(inference.get("daily_usd", 40.0))),
+                ("total", float(inference.get("total_usd", 600.0))),
+            ),
+            rates={"requests": (("60s", float(inference.get("requests_per_minute", 30))),)},
+            max_concurrent=int(inference.get("max_concurrent", 4)),
+        ),
+        "fetch": Limits(
+            rates={
+                "fetches": (
+                    ("1h", float(research.get("fetches_per_hour", 60))),
+                    ("24h", float(research.get("fetches_per_day", 500))),
+                ),
+                "novel_domains": (
+                    ("1h", float(research.get("novel_domains_per_hour", 20))),
+                ),
+                "searches": (("24h", float(research.get("searches_per_day", 100))),),
+            },
+        ),
+        "cap": Limits(
+            rates={
+                "requests": (("24h", float(capability.get("requests_per_day", 5))),),
+            },
+        ),
+        "pkg": Limits(
+            rates={
+                "requests": (
+                    ("1h", float(package.get("requests_per_hour", 200))),
+                    ("24h", float(package.get("requests_per_day", 800))),
+                ),
+                "novel_packages": (
+                    ("1h", float(package.get("novel_packages_per_hour", 30))),
+                ),
+                "artifacts": (("1h", float(package.get("artifacts_per_hour", 200))),),
+            },
+        ),
+        "git": Limits(rates={"ops": (("1h", float(git.get("ops_per_hour", 120))),)}),
+    }
+
+
+class AuthStore:
+    def __init__(self, db_path, *, limits: dict[str, Limits], config_raw: dict[str, Any]) -> None:
+        self.db = connect(db_path)
+        self.db.executescript(SCHEMA)
+        with transaction(self.db) as conn:
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+
+            if version not in (0, 1, 2, 3, 4, 5):
+                raise RuntimeError(
+                    f"Unsupported auth database schema version: {version}"
+                )
+
+            if version == 0:
+                for statement in SCHEMA_STATEMENTS:
+                    conn.execute(statement)
+                conn.execute("PRAGMA user_version = 1")
+
+            if version < 2:
+                for table in ("tokens", "refresh_credentials"):
+                    conn.execute(
+                        f"ALTER TABLE {table} ADD COLUMN "
+                        "account_id TEXT REFERENCES accounts(account_id)"
+                    )
+                    conn.execute(
+                        f"ALTER TABLE {table} ADD COLUMN "
+                        "execution_id TEXT REFERENCES execution_environments(execution_id)"
+                    )
+                    conn.execute(
+                        f"CREATE INDEX ix_{table}_execution "
+                        f"ON {table}(execution_id)"
+                    )
+
+                conn.execute("PRAGMA user_version = 2")
+
+            if version < 3:
+                conn.execute(
+                    "ALTER TABLE execution_environments "
+                    "ADD COLUMN credentials_blocked INTEGER "
+                    "NOT NULL DEFAULT 0 "
+                    "CHECK (credentials_blocked IN (0, 1))"
+                )
+                conn.execute("PRAGMA user_version = 3")
+
+            if version < 4:
+                conn.execute(
+                    "ALTER TABLE grants ADD COLUMN "
+                    "account_id TEXT REFERENCES accounts(account_id)"
+                )
+                conn.execute(
+                    "CREATE INDEX ix_grants_account_capability "
+                    "ON grants(account_id, capability)"
+                )
+                conn.execute("PRAGMA user_version = 4")
+
+            if version < 5:
+                conn.execute(
+                    "ALTER TABLE grants ADD COLUMN "
+                    "parent_grant_id TEXT REFERENCES grants(grant_id)"
+                )
+                conn.execute(
+                    "ALTER TABLE grants ADD COLUMN "
+                    "delegatable INTEGER NOT NULL DEFAULT 0 "
+                    "CHECK (delegatable IN (0, 1))"
+                )
+                conn.execute(
+                    "ALTER TABLE grants ADD COLUMN "
+                    "revocable INTEGER NOT NULL DEFAULT 1 "
+                    "CHECK (revocable IN (0, 1))"
+                )
+                conn.execute(
+                    "CREATE INDEX ix_grants_parent "
+                    "ON grants(parent_grant_id)"
+                )
+                conn.execute("PRAGMA user_version = 5")
+
+
+
+
+
+        with transaction(self.db) as conn:
+            columns = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(reservations)")
+            }
+            if "claimed_at" not in columns:
+                conn.execute(
+                    "ALTER TABLE reservations ADD COLUMN claimed_at TEXT"
+                )
+        self.limits = limits
+        self.raw = config_raw
+        auth_cfg = config_raw.get("auth") or {}
+        self.token_ttl = int(auth_cfg.get("token_ttl_seconds", 3600))
+        self.refresh_ttl_days = int(auth_cfg.get("refresh_ttl_days", 30))
+        self.throttle_seconds = int(auth_cfg.get("throttle_duration_seconds", 900))
+        self._ensure_state()
+
+    # -- system state ----------------------------------------------------
+
+    def _ensure_state(self) -> None:
+        row = self.db.execute("SELECT value FROM system_state WHERE key='state'").fetchone()
+        if row is None:
+            with transaction(self.db) as conn:
+                conn.execute(
+                    "INSERT INTO system_state (key, value, updated_at, reason) VALUES (?,?,?,?)",
+                    ("state", STATE_ACTIVE, utc_now(), "initial"),
+                )
+
+    def _get_state_row(self, key: str) -> sqlite3.Row | None:
+        return self.db.execute("SELECT * FROM system_state WHERE key=?", (key,)).fetchone()
+
+    def _set_state(self, key: str, value: str, reason: str, conn: sqlite3.Connection | None = None) -> None:
+        target = conn or self.db
+        target.execute(
+            "INSERT INTO system_state (key, value, updated_at, reason) VALUES (?,?,?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value, "
+            "updated_at=excluded.updated_at, reason=excluded.reason",
+            (key, value, utc_now(), reason),
+        )
+
+    def system_state(self) -> dict[str, Any]:
+        row = self._get_state_row("state")
+        state = row["value"] if row else STATE_ACTIVE
+        reason = row["reason"] if row else None
+
+        if state == STATE_THROTTLED:
+            until = self._get_state_row("throttle_until")
+            if until and until["value"] < utc_now():
+                # Throttles expire on their own. Freezes never do -- that
+                # asymmetry is deliberate: a throttle is a self-correcting
+                # response to suspicious behaviour, a freeze is an OWNER
+                # decision to stop.
+                with transaction(self.db) as conn:
+                    self._set_state("state", STATE_ACTIVE, "throttle expired", conn)
+                return {"state": STATE_ACTIVE, "reason": "throttle expired", "until": None}
+            return {
+                "state": STATE_THROTTLED,
+                "reason": reason,
+                "until": until["value"] if until else None,
+            }
+
+        return {"state": state, "reason": reason, "until": None}
+
+    def freeze(self, reason: str, *, actor: str) -> dict[str, Any]:
+        """Stop the agent. Works by revoking capability, not by asking it to halt."""
+        now = utc_now()
+        with transaction(self.db) as conn:
+            self._set_state("state", STATE_FROZEN, reason, conn)
+            self._set_state("frozen_by", actor, reason, conn)
+            revoked = conn.execute(
+                "UPDATE tokens SET revoked_at=?, revoked_reason=? WHERE revoked_at IS NULL",
+                (now, f"freeze: {reason}"),
+            ).rowcount
+            # The refresh credential must die too. Without this, a compromised
+            # agent host simply mints new tokens after the freeze.
+            revoked_refresh = conn.execute(
+                "UPDATE refresh_credentials SET revoked_at=?, revoked_reason=? "
+                "WHERE revoked_at IS NULL",
+                (now, f"freeze: {reason}"),
+            ).rowcount
+        log.critical("FROZEN by %s: %s (%d tokens, %d refresh creds revoked)",
+                     actor, reason, revoked, revoked_refresh)
+        return {"state": STATE_FROZEN, "tokens_revoked": revoked,
+                "refresh_revoked": revoked_refresh, "reason": reason}
+
+    def unfreeze(self, *, actor: str, reason: str) -> dict[str, Any]:
+        """OWNER-only, and never automatic. The agent cannot reactivate itself."""
+        with transaction(self.db) as conn:
+            self._set_state("state", STATE_ACTIVE, f"unfrozen by {actor}: {reason}", conn)
+        log.warning("UNFROZEN by %s: %s", actor, reason)
+        return {"state": STATE_ACTIVE}
+
+    def throttle(self, reason: str, *, seconds: int | None = None) -> dict[str, Any]:
+        """Degrade rather than stop.
+
+        Rate anomalies and repeated denials land here rather than in freeze:
+        with unfreeze being OWNER-only, letting a rate limit halt the
+        experiment would hand the agent -- or one injected web page -- a
+        denial-of-service switch it has no business holding.
+        """
+        current = self.system_state()
+        if current["state"] == STATE_FROZEN:
+            return current
+        duration = seconds or self.throttle_seconds
+        until = (datetime.now(timezone.utc) + timedelta(seconds=duration)).isoformat()
+        with transaction(self.db) as conn:
+            self._set_state("state", STATE_THROTTLED, reason, conn)
+            self._set_state("throttle_until", until, reason, conn)
+        log.warning("THROTTLED until %s: %s", until, reason)
+        return {"state": STATE_THROTTLED, "until": until, "reason": reason}
+
+    # -- tokens ----------------------------------------------------------
+
+    def issue_token(
+        self, *, capability: str, agent_id: str, bound_ip: str | None, ttl_seconds: int | None = None,
+        account_id: str | None = None,
+        execution_id: str | None = None,
+        conn: sqlite3.Connection | None = None
+    ) -> dict[str, Any]:
+        if capability not in TOKEN_PREFIXES:
+            raise ValueError(f"unknown capability {capability!r}")
+        secret = f"{TOKEN_PREFIXES[capability]}_{secrets.token_urlsafe(32)}"
+        token_id = secrets.token_hex(8)
+        now = datetime.now(timezone.utc)
+        expires = now + timedelta(seconds=ttl_seconds or self.token_ttl)
+
+        with (
+            transaction(self.db)
+            if conn is None else nullcontext(conn)
+        ) as conn:
+            if account_id is not None or execution_id is not None:
+                validate_credential_binding(
+                    conn,
+                    account_id=account_id,
+                    execution_id=execution_id,
+                )
+            conn.execute(
+                "INSERT INTO tokens (token_id, token_hash, agent_id, capability, bound_ip, "
+                "issued_at, expires_at, account_id, execution_id) "
+                "VALUES (?,?,?,?,?,?,?,?,?)",
+                (
+                    token_id, _hash_secret(secret), agent_id, capability,
+                    bound_ip, now.isoformat(), expires.isoformat(),
+                    account_id, execution_id,
+                ),
+            )
+        return {
+            "token_id": token_id,
+            "token": secret,          # returned exactly once
+            "capability": capability,
+            "expires_at": expires.isoformat(),
+        }
+
+    def introspect(
+        self, token: str, *, capability: str, source_ip: str | None
+    ) -> dict[str, Any]:
+        """Answer 'may this caller do this, right now?'.
+
+        Deliberately conflates every failure into a terse reason. A caller
+        probing the boundary learns whether it was allowed, not which of the
+        several checks it failed.
+        """
+        state = self.system_state()
+        base = {
+            "valid": False, "capability": None, "agent_id": None,
+            "token_id": None, "system_state": state["state"],
+        }
+
+        row = self.db.execute(
+            "SELECT * FROM tokens WHERE token_hash=?", (_hash_secret(token),)
+        ).fetchone()
+        if row is None:
+            return {**base, "reason": "unknown_token"}
+        if row["revoked_at"] is not None:
+            return {**base, "reason": "revoked"}
+        if row["expires_at"] < utc_now():
+            return {**base, "reason": "expired"}
+        if row["capability"] != capability:
+            return {**base, "reason": "wrong_capability"}
+        # IP binding: a token exfiltrated from the VM is useless from anywhere
+        # else, which bounds what a leaked token is worth.
+        if row["bound_ip"] and row["bound_ip"] != source_ip:
+            log.warning(
+                "token %s presented from %s, bound to %s",
+                row["token_id"], source_ip, row["bound_ip"],
+            )
+            return {**base, "reason": "ip_mismatch"}
+
+        return {
+            "valid": True,
+            "reason": "ok",
+            "capability": row["capability"],
+            "agent_id": row["agent_id"],
+            "account_id": row["account_id"],
+            "execution_id": row["execution_id"],
+            "token_id": row["token_id"],
+            "system_state": state["state"],
+        }
+
+    def revoke_all_tokens(self, reason: str) -> int:
+        with transaction(self.db) as conn:
+            return conn.execute(
+                "UPDATE tokens SET revoked_at=?, revoked_reason=? WHERE revoked_at IS NULL",
+                (utc_now(), reason),
+            ).rowcount
+
+    def revoke_refresh_credential(self, cred_id: str) -> bool:
+        with transaction(self.db) as conn:
+            result = conn.execute(
+                "UPDATE refresh_credentials SET revoked_at=? "
+                "WHERE cred_id=? AND revoked_at IS NULL",
+                (utc_now(), cred_id),
+            )
+
+            return result.rowcount == 1
+
+    def revoke_execution_credentials(
+        self, *, execution_id: str, reason: str
+    ) -> dict[str, int]:
+        now = utc_now()
+
+        with transaction(self.db) as conn:
+            updated = conn.execute(
+                "UPDATE execution_environments "
+                "SET credentials_blocked = 1 "
+                "WHERE execution_id = ?",
+                (execution_id,),
+            ).rowcount
+
+            if updated != 1:
+                raise ValueError("Unknown execution environment")
+
+            result = {}
+
+            for table in ("tokens", "refresh_credentials"):
+                result[table] = conn.execute(
+                    f"UPDATE {table} "
+                    "SET revoked_at=?, revoked_reason=? "
+                    "WHERE execution_id=? AND revoked_at IS NULL",
+                    (now, reason, execution_id),
+                ).rowcount
+
+            return result
+
+    # -- refresh credentials --------------------------------------------
+
+    def issue_refresh_credential(
+        self, *, agent_id: str, label: str,
+        account_id: str | None = None,
+        execution_id: str | None = None,
+    ) -> dict[str, Any]:
+        secret = f"{REFRESH_PREFIX}_{secrets.token_urlsafe(32)}"
+        cred_id = secrets.token_hex(8)
+        now = datetime.now(timezone.utc)
+        expires = now + timedelta(days=self.refresh_ttl_days)
+        resource_id = None
+
+        with transaction(self.db) as conn:
+            if account_id is not None or execution_id is not None:
+                validate_credential_binding(
+                    conn,
+                    account_id=account_id,
+                    execution_id=execution_id,
+                )
+                execution = conn.execute(
+                    "SELECT resource_id FROM execution_environments "
+                    "WHERE execution_id=? AND account_id=?",
+                    (execution_id, account_id),
+                ).fetchone()
+
+                if execution is None:
+                    raise ValueError("Execution not found")
+
+                resource_id = execution["resource_id"]
+
+            conn.execute(
+                "INSERT INTO refresh_credentials (cred_id, cred_hash, agent_id, label, "
+                "issued_at, expires_at, account_id, execution_id) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (cred_id, _hash_secret(secret), agent_id, label,
+                 now.isoformat(), expires.isoformat(),
+                 account_id, execution_id),
+            )
+        return {
+            "cred_id": cred_id,
+            "credential": secret,
+            "expires_at": expires.isoformat(),
+            "resource_id": resource_id,
+        }
+
+    def check_refresh_credential(self, credential: str) -> dict[str, Any] | None:
+        row = self.db.execute(
+            "SELECT * FROM refresh_credentials WHERE cred_hash=?",
+            (_hash_secret(credential),),
+        ).fetchone()
+        if row is None or row["revoked_at"] is not None or row["expires_at"] < utc_now():
+            return None
+        return {"cred_id": row["cred_id"], "agent_id": row["agent_id"]}
+
+    def refresh_access_tokens(
+        self, *, credential: str,
+        capabilities: list[str],
+        bound_ip: str,
+    ) -> dict[str, Any]:
+
+        if not bound_ip:
+            raise ValueError("Source IP required")
+
+        if any(c not in TOKEN_PREFIXES for c in capabilities):
+            raise ValueError("Unknown capability")
+
+        with transaction(self.db) as conn:
+            state = conn.execute(
+                "SELECT value FROM system_state WHERE key='state'"
+            ).fetchone()
+
+            if state is None or state["value"] == STATE_FROZEN:
+                raise ValueError("System unavailable")
+
+            row = conn.execute(
+                "SELECT * FROM refresh_credentials WHERE cred_hash=?",
+                (_hash_secret(credential),),
+            ).fetchone()
+
+            if (
+                row is None
+                or row["revoked_at"] is not None
+                or row["expires_at"] <= utc_now()
+            ):
+                raise ValueError("Invalid refresh credential")
+
+            validate_credential_binding(
+                conn,
+                account_id=row["account_id"],
+                execution_id=row["execution_id"],
+            )
+
+            issued = {}
+
+            for capability in dict.fromkeys(capabilities):
+                issued[capability] = self.issue_token(
+                    capability=capability,
+                    agent_id=row["account_id"],
+                    bound_ip=bound_ip,
+                    account_id=row["account_id"],
+                    execution_id=row["execution_id"],
+                    conn=conn,
+                )
+
+            return issued
+
+    # -- grants ----------------------------------------------------------
+
+    def create_grant(
+        self,
+        *,
+        capability: str,
+        scope: dict[str, Any],
+        created_by: str,
+        account_id: str | None = None,
+        experiment_id: str | None = None,
+        request_id: int | None = None,
+        max_spend_usd: float | None = None,
+        max_invocations: int | None = None,
+        expires_in_days: int | None = None,
+        delegatable: bool = False,
+    ) -> dict[str, Any]:
+        """Create a bounded, expiring grant.
+
+        ENFORCED by `reserve()`: `capability`, `max_spend_usd`,
+        `max_invocations`, `expires_at`, `revoked_at`.
+
+        INFORMATIONAL — `scope`. It is free-form JSON passed through to whatever
+        gateway implements the capability, and the control plane does not
+        interpret it. `{"max_videos": 5}` constrains nothing until a publishing
+        gateway exists to read it. Do not treat a scope value as a limit; put
+        real limits in `max_spend_usd` / `max_invocations`, which bind.
+        See docs/ENFORCEMENT.md.
+        """
+        grant_id = f"grant_{secrets.token_hex(6)}"
+        now = datetime.now(timezone.utc)
+        expires = (
+            (now + timedelta(days=expires_in_days)).isoformat() if expires_in_days else None
+        )
+        with transaction(self.db) as conn:
+            conn.execute(
+                "INSERT INTO grants (grant_id, capability, experiment_id, request_id, scope, "
+                "max_spend_usd, max_invocations, created_at, expires_at, created_by, account_id, delegatable) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    grant_id, capability, experiment_id, request_id,
+                    json.dumps(scope, sort_keys=True), max_spend_usd, max_invocations,
+                    now.isoformat(), expires, created_by, account_id, int(delegatable),
+                ),
+            )
+        return {"grant_id": grant_id, "expires_at": expires}
+
+    def delegate_grant(
+        self, *, actor_account_id, parent_grant_id,
+        recipient_account_id, max_spend_usd=None,
+        max_invocations=None, expires_in_days=None,
+        delegatable=False, revocable=True,
+    ):
+        """Create derived authority without expanding the parent grant."""
+        if type(delegatable) is not bool or type(revocable) is not bool:
+            raise ValueError("Invalid delegation flags")
+
+        if max_spend_usd is not None and (
+            type(max_spend_usd) not in (int, float)
+            or not math.isfinite(max_spend_usd)
+            or max_spend_usd < 0
+        ):
+            raise ValueError("Invalid spend limit")
+
+        if max_invocations is not None and (
+            type(max_invocations) is not int or max_invocations < 0
+        ):
+            raise ValueError("Invalid invocation limit")
+
+        if expires_in_days is not None and (
+            type(expires_in_days) is not int or expires_in_days <= 0
+        ):
+            raise ValueError("Invalid duration")
+
+        with transaction(self.db) as conn:
+            chain = self._grant_chain(conn, parent_grant_id)
+            if not chain:
+                raise ValueError("Inactive parent grant")
+
+            parent = chain[0]
+
+            if parent["account_id"] != actor_account_id:
+                raise ValueError("Not the grant holder")
+
+            if not actor_account_id or not parent["delegatable"]:
+                raise ValueError("Delegation not permitted")
+
+            if recipient_account_id == actor_account_id:
+                raise ValueError("Cannot delegate to self")
+
+            if conn.execute(
+                "SELECT 1 FROM accounts WHERE account_id=?",
+                (recipient_account_id,),
+            ).fetchone() is None:
+                raise ValueError("Unknown recipient")
+
+            self._expire_stale_reservations(conn)
+
+            for ancestor in chain:
+                limit = ancestor["max_spend_usd"]
+
+                if limit is not None:
+                    remaining = max(
+                        0, limit - self._authority_committed(
+                            conn, ancestor["grant_id"]
+                        )
+                    )
+                    if max_spend_usd is None:
+                        max_spend_usd = remaining
+                    elif max_spend_usd > remaining:
+                        raise ValueError("Exceeds available authority")
+
+                limit = ancestor["max_invocations"]
+
+                if limit is not None:
+                    remaining = max(
+                        0, limit - ancestor["invocations_used"]
+                    )
+                    if max_invocations is None:
+                        max_invocations = remaining
+                    elif max_invocations > remaining:
+                        raise ValueError("Exceeds available invocations")
+
+            now = datetime.now(timezone.utc)
+
+            expiries = [
+                row["expires_at"] for row in chain
+                if row["expires_at"] is not None
+            ]
+
+            if expires_in_days is not None:
+                requested = (
+                    now + timedelta(days=expires_in_days)
+                ).isoformat()
+                if expiries and requested > min(expiries):
+                    raise ValueError("Exceeds parent duration")
+                expiries.append(requested)
+
+            expires = min(expiries) if expiries else None
+            grant_id = f"grant_{secrets.token_hex(6)}"
+
+            conn.execute(
+                "INSERT INTO grants "
+                "(grant_id, capability, experiment_id, scope, "
+                "max_spend_usd, max_invocations, created_at, "
+                "expires_at, created_by, account_id, parent_grant_id, "
+                "delegatable, revocable) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    grant_id, parent["capability"],
+                    parent["experiment_id"], parent["scope"],
+                    max_spend_usd, max_invocations,
+                    now.isoformat(), expires, actor_account_id,
+                    recipient_account_id, parent_grant_id,
+                    int(delegatable), int(revocable),
+                ),
+            )
+
+        return {
+            "grant_id": grant_id,
+            "parent_grant_id": parent_grant_id,
+            "account_id": recipient_account_id,
+            "expires_at": expires,
+        }
+
+    def revoke_delegation(self, *, actor_account_id, grant_id):
+        """Only the original delegator can revoke a revocable grant."""
+        with transaction(self.db) as conn:
+            return conn.execute(
+                "UPDATE grants SET revoked_at=? "
+                "WHERE grant_id=? AND created_by=? "
+                "AND parent_grant_id IS NOT NULL "
+                "AND revocable=1 AND revoked_at IS NULL",
+                (utc_now(), grant_id, actor_account_id),
+            ).rowcount == 1
+
+    def active_grants(self, capability: str | None = None, *, account_id: str | None = None) -> list[dict[str, Any]]:
+        """Active grants, with REAL remaining capacity computed from usage.
+
+        `max_spend_usd` was previously stored and displayed but never consulted,
+        so a grant could show a $20 cap while spending was governed solely by
+        the config ceiling. The remaining figures below come from the same
+        tables `reserve()` reads, so what the OWNER sees is what is enforced.
+        """
+        now = utc_now()
+        clauses = ["revoked_at IS NULL", "(expires_at IS NULL OR expires_at > ?)"]
+        params: list[Any] = [now]
+        if account_id is not None:
+            clauses.append("account_id = ?")
+            params.append(account_id)
+
+        if capability:
+            clauses.append("capability = ?")
+            params.append(capability)
+        rows = self.db.execute(
+            f"SELECT * FROM grants WHERE {' AND '.join(clauses)} ORDER BY created_at DESC",
+            params,
+        ).fetchall()
+        out = []
+        for r in rows:
+            chain = self._grant_chain(self.db, r["grant_id"])
+            if not chain:
+                continue
+
+            spent = self.grant_spend(self.db, r["grant_id"])
+
+            spend_limits = [
+                max(0.0, g["max_spend_usd"] -
+                    self._authority_committed(self.db, g["grant_id"]))
+                for g in chain
+                if g["max_spend_usd"] is not None
+            ]
+
+            invocation_limits = [
+                max(0, g["max_invocations"] - g["invocations_used"])
+                for g in chain
+                if g["max_invocations"] is not None
+            ]
+            out.append(
+                {
+                    "grant_id": r["grant_id"],
+                    "account_id": r["account_id"],
+                    "capability": r["capability"],
+                    "experiment_id": r["experiment_id"],
+                    "request_id": r["request_id"],
+                    # INFORMATIONAL: free-form, passed to whichever gateway
+                    # implements the capability. The control plane does not
+                    # interpret it -- see docs/ENFORCEMENT.md.
+                    "scope": json.loads(r["scope"]),
+                    "max_spend_usd": r["max_spend_usd"],
+                    "spend_used_usd": round(spent, 6),
+                    "spend_remaining_usd": (
+                        round(min(spend_limits), 6)
+                        if spend_limits else None
+                    ),
+                    "max_invocations": r["max_invocations"],
+                    "invocations_used": r["invocations_used"],
+                    "invocations_remaining": (
+                        min(invocation_limits)
+                        if invocation_limits else None
+                    ),
+                    "created_at": r["created_at"],
+                    "expires_at": r["expires_at"],
+                    "created_by": r["created_by"],
+                    "parent_grant_id": r["parent_grant_id"],
+                    "delegatable": bool(r["delegatable"]),
+                    "revocable": bool(r["revocable"]),
+                }
+            )
+        return out
+
+    def grant_spend(self, conn: sqlite3.Connection, grant_id: str) -> float:
+        row = conn.execute(
+            "SELECT COALESCE(SUM(amount),0) AS total FROM usage_events "
+            "WHERE grant_id = ? AND meter = 'usd'",
+            (grant_id,),
+        ).fetchone()
+        return float(row["total"])
+
+    def _grant_open_reserved(self, conn: sqlite3.Connection, grant_id: str) -> float:
+        row = conn.execute(
+            "SELECT COALESCE(SUM(amount_usd),0) AS total FROM reservations "
+            "WHERE grant_id = ? AND state = 'open'",
+            (grant_id,),
+        ).fetchone()
+        return float(row["total"])
+
+    def _grant_chain(self, conn, grant_id):
+        """Resolve authority ancestry, failing closed on invalid chains."""
+        chain = []
+        seen = set()
+        now = utc_now()
+
+        while grant_id is not None:
+            if grant_id in seen:
+                return None
+
+            seen.add(grant_id)
+
+            row = conn.execute(
+                "SELECT * FROM grants WHERE grant_id=?",
+                (grant_id,),
+            ).fetchone()
+
+            if row is None or row["revoked_at"] is not None:
+                return None
+
+            if row["expires_at"] is not None and row["expires_at"] <= now:
+                return None
+
+            if chain and row["capability"] != chain[0]["capability"]:
+                return None
+
+            chain.append(row)
+            grant_id = row["parent_grant_id"]
+
+        return chain
+
+    def _authority_committed(self, conn, grant_id):
+        """Count direct and descendant spending, including reservations."""
+        row = conn.execute(
+            """
+            WITH RECURSIVE descendants(id) AS (
+                SELECT grant_id FROM grants WHERE grant_id = ?
+                UNION
+                SELECT g.grant_id FROM grants g
+                JOIN descendants d ON g.parent_grant_id = d.id
+            )
+            SELECT
+                (SELECT COALESCE(SUM(amount), 0)
+                 FROM usage_events
+                 WHERE meter = 'usd'
+                 AND grant_id IN (SELECT id FROM descendants))
+                +
+                (SELECT COALESCE(SUM(amount_usd), 0)
+                 FROM reservations
+                 WHERE state = 'open'
+                 AND grant_id IN (SELECT id FROM descendants))
+                AS total
+            """,
+            (grant_id,),
+        ).fetchone()
+
+        return float(row["total"])
+
+    def _select_grant(
+        self, conn: sqlite3.Connection, capability: str,
+        amount_usd: float, account_id: str | None = None
+    ) -> tuple[str | None, str | None]:
+        """Pick the grant this spend is charged against.
+
+        Returns (grant_id, denial_reason). Grants expiring soonest are consumed
+        first, so a grant does not sit unused until it lapses while a later one
+        is drained.
+        """
+        now = utc_now()
+        rows = conn.execute(
+            "SELECT * FROM grants WHERE capability = ? AND revoked_at IS NULL "
+            "AND account_id IS ? "
+            "AND (expires_at IS NULL OR expires_at > ?) "
+            "ORDER BY (expires_at IS NULL), expires_at ASC",
+            (capability, account_id, now),
+        ).fetchall()
+
+        if not rows:
+            if account_id is None and capability in STANDING_CAPABILITIES:
+                return None, None
+            return None, "no_active_grant"
+
+        exhausted = False
+        for row in rows:
+            grant_id = row["grant_id"]
+
+            chain = self._grant_chain(conn, grant_id)
+            if not chain:
+                continue
+
+            permitted = True
+
+            for ancestor in chain:
+                ancestor_id = ancestor["grant_id"]
+                invocation_limit = ancestor["max_invocations"]
+                spend_limit = ancestor["max_spend_usd"]
+
+                if (
+                    invocation_limit is not None
+                    and ancestor["invocations_used"] >= invocation_limit
+                ):
+                    permitted = False
+                    break
+
+                if spend_limit is not None:
+                    committed = self._authority_committed(
+                        conn, ancestor_id
+                    )
+                    if committed + amount_usd > spend_limit:
+                        permitted = False
+                        break
+
+            if not permitted:
+                exhausted = True
+                continue
+
+            return grant_id, None
+
+        return None, "grant_exhausted" if exhausted else "no_active_grant"
+
+    def revoke_grant(self, grant_id: str, reason: str) -> bool:
+        with transaction(self.db) as conn:
+            return conn.execute(
+                "UPDATE grants SET revoked_at=? WHERE grant_id=? AND revoked_at IS NULL",
+                (utc_now(), grant_id),
+            ).rowcount > 0
+
+    # -- trusted commits ---------------------------------------------------
+
+    def mark_commit_trusted(
+        self, *, sha: str, ref: str, marked_by: str, note: str = ""
+    ) -> dict[str, Any]:
+        """Record that the OWNER reviewed this commit and would restore to it.
+
+        A push is evidence that the agent wrote something; it is not evidence that
+        the something is safe. Only this call creates a recovery point.
+        """
+        if not re.fullmatch(r"[0-9a-f]{40}", sha):
+            raise ValueError("sha must be a full 40-character hex commit id")
+        with transaction(self.db) as conn:
+            conn.execute(
+                "INSERT INTO trusted_commits (sha, ref, marked_at, marked_by, note) "
+                "VALUES (?,?,?,?,?) ON CONFLICT(sha) DO UPDATE SET "
+                "marked_at=excluded.marked_at, marked_by=excluded.marked_by, "
+                "note=excluded.note, revoked_at=NULL",
+                (sha, ref, utc_now(), marked_by, note),
+            )
+        return {"sha": sha, "ref": ref, "marked_at": utc_now()}
+
+    def revoke_commit_trust(self, sha: str, reason: str) -> bool:
+        """Withdraw a trust mark -- used when bisection shows a commit that was
+        marked trusted actually post-dates the injection point."""
+        with transaction(self.db) as conn:
+            return conn.execute(
+                "UPDATE trusted_commits SET revoked_at=?, "
+                "note=COALESCE(note,'')||' | revoked: '||? WHERE sha=? AND revoked_at IS NULL",
+                (utc_now(), reason, sha),
+            ).rowcount > 0
+
+    def trusted_commits(self, *, before: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+        """Trust marks, newest first.
+
+        `before` restricts to marks made before a timestamp -- which is exactly
+        the recovery query: given the injection point found by bisecting the
+        fetch log, what is the newest commit trusted before it?
+        """
+        clauses = ["revoked_at IS NULL"]
+        params: list[Any] = []
+        if before:
+            clauses.append("marked_at < ?")
+            params.append(before)
+        rows = self.db.execute(
+            f"SELECT * FROM trusted_commits WHERE {' AND '.join(clauses)} "
+            "ORDER BY marked_at DESC LIMIT ?",
+            (*params, limit),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    # -- usage accounting ------------------------------------------------
+
+    def _window_start(self, window: str) -> str | None:
+        seconds = parse_window(window)
+        if seconds is None:
+            return None
+        return (datetime.now(timezone.utc) - timedelta(seconds=seconds)).isoformat()
+
+    def _settled(self, conn: sqlite3.Connection, capability: str, meter: str, window: str) -> float:
+        start = self._window_start(window)
+        if start is None:
+            row = conn.execute(
+                "SELECT COALESCE(SUM(amount),0) AS total FROM usage_events "
+                "WHERE capability=? AND meter=?",
+                (capability, meter),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT COALESCE(SUM(amount),0) AS total FROM usage_events "
+                "WHERE capability=? AND meter=? AND ts >= ?",
+                (capability, meter, start),
+            ).fetchone()
+        return float(row["total"])
+
+    def _expire_stale_reservations(self, conn: sqlite3.Connection) -> int:
+        cutoff = (
+            datetime.now(timezone.utc) - timedelta(seconds=RESERVATION_TTL_SECONDS)
+        ).isoformat()
+        count = conn.execute(
+            "UPDATE reservations SET state='expired', settled_at=? "
+            "WHERE state='open' AND capability != 'infer' AND created_at < ?",
+            (utc_now(), cutoff),
+        ).rowcount
+        if count:
+            log.warning(
+                "expired %d stale reservation(s); a proxy died mid-request or a "
+                "request outlived RESERVATION_TTL_SECONDS", count
+            )
+        return count
+
+    def _open_reserved(self, conn: sqlite3.Connection, capability: str) -> float:
+        row = conn.execute(
+            "SELECT COALESCE(SUM(amount_usd),0) AS total FROM reservations "
+            "WHERE capability=? AND state='open'",
+            (capability,),
+        ).fetchone()
+        return float(row["total"])
+
+    def _resolve_reservation_identity(
+        self, conn: sqlite3.Connection, *,
+        token_id: str, capability: str,
+    ) -> dict[str, str]:
+
+        row = conn.execute(
+            "SELECT * FROM tokens WHERE token_id=?",
+            (token_id,),
+        ).fetchone()
+
+        if (
+            row is None
+            or row["revoked_at"] is not None
+            or row["expires_at"] <= utc_now()
+            or row["capability"] != capability
+        ):
+            raise ValueError("Invalid reservation credential")
+
+        validate_credential_binding(
+            conn,
+            account_id=row["account_id"],
+            execution_id=row["execution_id"],
+        )
+
+        return {
+            "account_id": row["account_id"],
+            "execution_id": row["execution_id"],
+        }
+
+    def reserve(
+        self, *, capability: str, amount_usd: float, detail: dict[str, Any] | None = None,
+        account_id: str | None = None,
+        token_id: str | None = None
+    ) -> dict[str, Any]:
+        """Atomically claim budget before a spend is made.
+
+        The whole check-and-claim runs inside one BEGIN IMMEDIATE, and open
+        reservations count as spent. Without both properties, four concurrent
+        requests -- which is exactly what a sub-agent swarm produces -- each
+        read the same remaining budget and collectively blow the cap.
+        """
+        if amount_usd < 0:
+            raise ValueError("amount_usd must be non-negative")
+
+        limits = self.limits.get(capability, Limits())
+        state = self.system_state()
+        if state["state"] == STATE_FROZEN:
+            return {
+                "granted": False, "reservation_id": None,
+                "reason": "frozen", "remaining_usd": 0.0, "window": "",
+                "grant_id": None,
+            }
+
+        with transaction(self.db) as conn:
+            if token_id is not None:
+                try:
+                    identity = self._resolve_reservation_identity(
+                        conn,
+                        token_id=token_id,
+                        capability=capability,
+                    )
+                    account_id = identity["account_id"]
+                except ValueError:
+                    return {
+                        "granted": False,
+                        "reservation_id": None,
+                        "reason": "invalid_credential",
+                        "remaining_usd": 0.0,
+                        "window": "",
+                        "grant_id": None,
+                    }
+
+            self._expire_stale_reservations(conn)
+
+            if limits.max_concurrent is not None:
+                open_count = conn.execute(
+                    "SELECT COUNT(*) AS n FROM reservations WHERE capability=? AND state='open'",
+                    (capability,),
+                ).fetchone()["n"]
+                if open_count >= limits.max_concurrent:
+                    return {
+                        "granted": False, "reservation_id": None,
+                        "reason": "max_concurrent", "remaining_usd": 0.0,
+                        "window": f"concurrent:{limits.max_concurrent}",
+                        "grant_id": None,
+                    }
+
+            # The grant is the narrower of the two constraints and is checked
+            # first: a capability with no grant and no standing entitlement is
+            # denied before any config ceiling is even consulted.
+            grant_id, grant_denial = self._select_grant(
+                conn, capability, amount_usd,
+                account_id=account_id,
+            )
+            if grant_denial is not None:
+                return {
+                    "granted": False, "reservation_id": None,
+                    "reason": grant_denial, "remaining_usd": 0.0,
+                    "window": "grant", "grant_id": None,
+                }
+
+            reserved = self._open_reserved(conn, capability)
+            for window, cap in limits.budgets:
+                committed = self._settled(conn, capability, "usd", window) + reserved
+                if committed + amount_usd > cap:
+                    return {
+                        "granted": False, "reservation_id": None,
+                        "reason": "budget_exceeded",
+                        "remaining_usd": max(0.0, cap - committed),
+                        "window": window, "grant_id": None,
+                    }
+
+            reservation_id = f"res_{secrets.token_hex(32)}"
+            conn.execute(
+                "INSERT INTO reservations (reservation_id, capability, amount_usd, state, "
+                "detail, created_at, grant_id) VALUES (?,?,?,'open',?,?,?)",
+                (
+                    reservation_id, capability, amount_usd,
+                    json.dumps(detail or {}, sort_keys=True, default=str), utc_now(),
+                    grant_id,
+                ),
+            )
+            # Invocations are consumed at reservation, not settlement: a
+            # request that is issued and then abandoned still used the grant.
+            if grant_id is not None:
+                for ancestor in self._grant_chain(conn, grant_id):
+                    conn.execute(
+                        "UPDATE grants SET invocations_used = invocations_used + 1 "
+                        "WHERE grant_id = ?",
+                        (ancestor["grant_id"],),
+                    )
+
+            smallest = min(
+                (cap - self._settled(conn, capability, "usd", w) - reserved - amount_usd
+                 for w, cap in limits.budgets),
+                default=0.0,
+            )
+
+        return {
+            "granted": True, "reservation_id": reservation_id,
+            "reason": "ok", "remaining_usd": max(0.0, smallest), "window": "",
+            "grant_id": grant_id,
+        }
+
+    def claim_reservation(
+        self, reservation_id: str, *,
+        expected_model: str,
+        max_output_tokens: int,
+        required_usd: float,
+    ) -> dict[str, Any]:
+        if (
+            type(max_output_tokens) is not int
+            or max_output_tokens <= 0
+            or not math.isfinite(required_usd)
+            or required_usd < 0
+        ):
+            return {"ok": False}
+
+        with transaction(self.db) as conn:
+            row = conn.execute(
+                "SELECT * FROM reservations "
+                "WHERE reservation_id=? AND capability='infer' "
+                "AND state='open' AND claimed_at IS NULL",
+                (reservation_id,),
+            ).fetchone()
+
+            if row is None:
+                return {"ok": False}
+
+            if row["grant_id"] is not None:
+                if not self._grant_chain(conn, row["grant_id"]):
+                    return {"ok": False}
+
+            detail = json.loads(row["detail"])
+
+            state = conn.execute(
+                "SELECT * FROM system_state WHERE key='state'"
+            ).fetchone()
+
+            if state is None or state["value"] == STATE_FROZEN:
+                return {"ok": False}
+
+            now = utc_now()
+
+            token = conn.execute(
+                "SELECT * FROM tokens WHERE token_id=?",
+                (detail.get("token_id"),),
+            ).fetchone()
+
+            if (
+                token is None
+                or token["revoked_at"] is not None
+                or token["expires_at"] <= now
+                or token["capability"] != "infer"
+                or token["agent_id"] != detail.get("agent_id")
+            ):
+                return {"ok": False}
+
+
+            if (
+                detail.get("model") != expected_model
+                or max_output_tokens > detail.get("max_tokens", 0)
+                or required_usd > row["amount_usd"]
+                or not detail.get("agent_id")
+                or not detail.get("token_id")
+            ):
+                return {"ok": False}
+
+            changed = conn.execute(
+                "UPDATE reservations SET claimed_at=? "
+                "WHERE reservation_id=? AND claimed_at IS NULL",
+                (utc_now(), reservation_id),
+            ).rowcount
+
+        return {"ok": changed == 1}
+
+    def settle(
+        self, reservation_id: str, actual_usd: float,
+        *, expected_model: str | None = None
+    ) -> dict[str, Any]:
+        """Convert a reservation into real recorded spend."""
+        if not math.isfinite(actual_usd) or actual_usd < 0:
+            raise ValueError("actual_usd must be non-negative")
+        with transaction(self.db) as conn:
+            row = conn.execute(
+                "SELECT * FROM reservations WHERE reservation_id=?", (reservation_id,)
+            ).fetchone()
+            if row is None:
+                return {"ok": False, "reason": "unknown_reservation"}
+            detail = json.loads(row["detail"])
+
+            if expected_model is not None:
+                detail = json.loads(row["detail"])
+                if row["capability"] != "infer":
+                    return {"ok": False, "reason": "capability_mismatch"}
+                if detail.get("model") != expected_model:
+                    return {"ok": False, "reason": "model_mismatch"}
+                if row["state"] not in ("open", "settled"):
+                    return {"ok": False, "reason": "invalid_reservation_state"}
+
+            if row["state"] == "settled":
+                if row["settled_usd"] != actual_usd:
+                    return {
+                        "ok": False,
+                        "reason": "settlement_amount_conflict",
+                    }
+                return {
+                    "ok": True,
+                    "capability": row["capability"],
+                    "settled_usd": row["settled_usd"],
+                    "already_settled": True,
+                    "grant_id": row["grant_id"],
+                }
+
+            if row["state"] != "open":
+                # An expired reservation still settles: the money was really
+                # spent, and dropping it would under-report the budget.
+                log.warning(
+                    "settling reservation %s in state %s", reservation_id, row["state"]
+                )
+            conn.execute(
+                "UPDATE reservations SET state='settled', settled_usd=?, settled_at=? "
+                "WHERE reservation_id=?",
+                (actual_usd, utc_now(), reservation_id),
+            )
+            conn.execute(
+                "INSERT INTO usage_events (capability, meter, amount, ts, detail, grant_id) "
+                "VALUES (?,?,?,?,?,?)",
+                (
+                    row["capability"], "usd", actual_usd, utc_now(),
+                    row["detail"], row["grant_id"],
+                ),
+            )
+        return {
+            "ok": True, "capability": row["capability"],
+            "settled_usd": actual_usd, "grant_id": row["grant_id"],
+        }
+
+    def pending_inference_reservations(
+        self, older_than_seconds: int = 300
+    ) -> list[dict[str, Any]]:
+        cutoff = (
+            datetime.now(timezone.utc)
+            - timedelta(seconds=older_than_seconds)
+        ).isoformat()
+
+        rows = self.db.execute(
+            "SELECT reservation_id, amount_usd, detail, created_at "
+            "FROM reservations "
+            "WHERE capability='infer' AND state='open' "
+            "AND created_at < ? ORDER BY created_at",
+            (cutoff,),
+        ).fetchall()
+
+        return [dict(row) for row in rows]
+
+    def release(self, reservation_id: str) -> dict[str, Any]:
+        """Cancel a reservation that never became a charge (request rejected
+        upstream, client disconnected before any tokens were produced)."""
+        with transaction(self.db) as conn:
+            changed = conn.execute(
+                "UPDATE reservations SET state='released', settled_at=? "
+                "WHERE reservation_id=? AND state='open' AND claimed_at IS NULL",
+                (utc_now(), reservation_id),
+            ).rowcount
+        return {"ok": changed > 0}
+
+    def consume_rate(self, *, capability: str, meter: str, cost: float = 1.0) -> dict[str, Any]:
+        """Atomically consume from a non-monetary meter (requests, fetches,
+        novel domains, capability requests)."""
+        limits = self.limits.get(capability, Limits())
+        specs = limits.rate_specs(meter)
+        state = self.system_state()
+        if state["state"] == STATE_FROZEN:
+            return {"allowed": False, "reason": "frozen", "meter": meter, "window": ""}
+
+        with transaction(self.db) as conn:
+            for window, cap in specs:
+                used = self._settled(conn, capability, meter, window)
+                if used + cost > cap:
+                    return {
+                        "allowed": False, "reason": "rate_exceeded",
+                        "meter": meter, "window": window,
+                        "used": used, "cap": cap,
+                    }
+            conn.execute(
+                "INSERT INTO usage_events (capability, meter, amount, ts) VALUES (?,?,?,?)",
+                (capability, meter, cost, utc_now()),
+            )
+        return {"allowed": True, "reason": "ok", "meter": meter, "window": ""}
+
+    def record_meter(self, *, capability: str, meter: str, amount: float = 1.0) -> None:
+        """Record without enforcing (denial counters, observational meters)."""
+        with transaction(self.db) as conn:
+            conn.execute(
+                "INSERT INTO usage_events (capability, meter, amount, ts) VALUES (?,?,?,?)",
+                (capability, meter, amount, utc_now()),
+            )
+
+    def usage_summary(self) -> dict[str, Any]:
+        """Everything the dashboard needs to render the facts panel."""
+        out: dict[str, Any] = {"state": self.system_state(), "capabilities": {}}
+        with transaction(self.db, immediate=False) as conn:
+            for capability, limits in self.limits.items():
+                entry: dict[str, Any] = {"budgets": [], "rates": {}}
+                for window, cap in limits.budgets:
+                    used = self._settled(conn, capability, "usd", window)
+                    reserved = self._open_reserved(conn, capability)
+                    entry["budgets"].append(
+                        {
+                            "window": window, "cap_usd": cap,
+                            "used_usd": round(used, 6),
+                            "reserved_usd": round(reserved, 6),
+                            "remaining_usd": round(max(0.0, cap - used - reserved), 6),
+                            "fraction": round((used + reserved) / cap, 4) if cap else 0.0,
+                        }
+                    )
+                for meter, specs in (limits.rates or {}).items():
+                    entry["rates"][meter] = [
+                        {
+                            "window": window, "cap": cap,
+                            "used": self._settled(conn, capability, meter, window),
+                        }
+                        for window, cap in specs
+                    ]
+                out["capabilities"][capability] = entry
+        return out
