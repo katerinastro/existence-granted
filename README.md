@@ -46,3 +46,7 @@ any particular model, provider, runtime, or framework.
 Early development. Not yet production-ready.
 
 Each module will be documented as it is developed.
+
+Local tests are run with pytest (dev dependencies are listed in `requirements-dev.txt`):
+
+    python -m pytest -q
