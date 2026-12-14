@@ -1,0 +1,619 @@
+"""Trusted log service (cp-log).
+
+Owns ledger.db exclusively. Exposes an append-only interface over a unix socket:
+there is no update verb and no delete verb to call, from any uid. Changing
+history therefore needs write access to the database file, or control of this
+process.
+
+What protects history, and how far, is deliberately limited:
+
+* The hash chain is unkeyed SHA-256. `verify` detects an edit or deletion that
+  leaves the rest of the chain untouched. Someone who can write the file can
+  also recompute every later hash, and the result verifies cleanly; only
+  comparison with a copy held elsewhere exposes that. Removing entries from the
+  end is not detected by `verify` at all.
+* The export copies entries to object storage on a timer (hourly by default).
+  Entries not yet exported have no outside copy. The export does not check the
+  chain first, so it copies whatever the database holds at the time, and its
+  progress marker lives in the same database. It is a separate copy, not proof
+  of integrity, and nothing yet compares it with the live database.
+* The copy is unalterable only on an S3 bucket whose object lock and default
+  retention are configured outside this code. The `local` backend (the
+  default) writes ordinary files.
+
+Producer is set by this service from the caller's peer uid, never taken from
+the message. Actor, account and execution ids are still what the calling
+service says they are.
+
+Two streams that must never be merged:
+
+  trusted_events — what infrastructure observed and executed. Authoritative.
+  agent_claims   — what an agent said, attributed to its account. Stored for
+                   analysis. Never authoritative.
+
+Agents have no write path to either. Every caller is a control-plane service,
+identified by its peer uid; agents reach this service only indirectly, through
+those services. Any number of accounts may be active: events carry account and
+execution ids in their payload, and claims and fetch-index rows carry the
+account they belong to.
+
+Some event types can be written by one service only (see RESERVED_EVENT_TYPES):
+the Account & Authority namespaces by the auth service, so no other service can
+forge a grant, a freeze or a credential event; and research.fetch by the fetch
+service, so no other service can manufacture citation evidence.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+from typing import Any
+
+from common.config import Config, ConfigError, Role, get_config
+from common.dbutil import connect, transaction, utc_now
+from common.hashchain import GENESIS_HASH, entry_hash, verify_chain
+from common.redact import default_redactor
+from common.sockrpc import CallContext, RpcError, RpcServer, UidPolicy
+from common.storage import Storage, build_storage
+from common.urlnorm import normalize_url
+
+log = logging.getLogger(__name__)
+
+#: Event type whose payload is indexed for the citation cross-check.
+FETCH_EVENT_TYPE = "research.fetch"
+
+MAX_QUERY_LIMIT = 1000
+MAX_VERIFY_LIMIT = 100_000
+
+#: Lowercase dotted names, e.g. "grant.created". Rejecting anything else keeps
+#: the reserved-namespace check below sound: "Grant.created" or " grant.created"
+#: cannot slip past it as a look-alike.
+EVENT_TYPE_RE = re.compile(r"^[a-z0-9_]+(?:\.[a-z0-9_]+)*$")
+
+#: Event types only one service may write. An entry ending in "." reserves the
+#: whole namespace; any other entry is exact.
+RESERVED_EVENT_TYPES: dict[str, Role] = {
+    # The authority record.
+    "account.": Role.AUTH,
+    "execution.": Role.AUTH,
+    "grant.": Role.AUTH,
+    "auth.": Role.AUTH,
+    "system.freeze": Role.AUTH,
+    "system.unfreeze": Role.AUTH,
+    "inference.settled": Role.AUTH,
+    "git.commit_trusted": Role.AUTH,
+    "git.commit_trust_revoked": Role.AUTH,
+    # Citation evidence: feeds fetch_index, which fetched_urls trusts.
+    FETCH_EVENT_TYPE: Role.FETCH,
+}
+
+#: Roles allowed to append to the trusted stream. The uid policy in
+#: build_server and the production startup check both use this one list.
+WRITER_ROLES: tuple[Role, ...] = (
+    Role.INFER, Role.FETCH, Role.CAP, Role.PKG, Role.AUTH, Role.DASH, Role.KILLSWITCH,
+)
+
+#: Prefix for a producer the peer uid could not pin to a single role. This is
+#: always the case in development, where every role is the current uid.
+UNVERIFIED_PRODUCER_PREFIX = "unverified:"
+MAX_PRODUCER_LABEL = 64
+
+
+def reserved_role(event_type: str) -> Role | None:
+    for name, role in RESERVED_EVENT_TYPES.items():
+        if event_type == name or (name.endswith(".") and event_type.startswith(name)):
+            return role
+    return None
+
+
+def check_writer_uid_separation(config: Config) -> None:
+    """Refuse to run in production if a writing role shares its uid.
+
+    Every per-service control here -- reserved event types, derived producers
+    -- depends on the kernel telling writers apart by uid. A writing role
+    whose uid also belongs to any other role (writer or not) makes that
+    impossible: both processes could write each other's reserved events, and
+    the producer could only be recorded as unverified.
+
+    Development mode is exempt: there every role is deliberately the current
+    uid, and common.config already warns about it at load time.
+    """
+    if not config.is_production:
+        return
+
+    shared: dict[int, list[str]] = {}
+    for role in WRITER_ROLES:
+        uid = config.uid(role)
+        holders = sorted(r.value for r in Role if config.uid(r) == uid)
+        if len(holders) > 1:
+            shared[uid] = holders
+
+    if shared:
+        detail = "; ".join(
+            f"uid {uid} is shared by {', '.join(roles)}" for uid, roles in sorted(shared.items())
+        )
+        raise ConfigError(
+            "Refusing to start the trusted log in production: each writing role "
+            f"needs its own unix user. {detail}."
+        )
+
+
+def _scrub_identifier(value: str, field: str) -> str:
+    """Identifiers and type names are matched and indexed, so they are refused
+    rather than rewritten: a "[REDACTED]" account id would merge unrelated
+    rows under one key."""
+    if default_redactor.scrub_text(value) != value:
+        raise RpcError("bad_request", f"{field} contains secret-like material")
+    return value
+
+
+def _bounded_limit(value: Any, default: int, maximum: int) -> int:
+    """Clamp a caller-supplied limit. SQLite treats a negative LIMIT as "no
+    limit", so a bare min() would let `limit=-1` bypass the cap."""
+    try:
+        limit = int(value) if value is not None else default
+    except (TypeError, ValueError):
+        raise RpcError("bad_request", "limit must be an integer") from None
+    return max(1, min(limit, maximum))
+
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS trusted_events (
+    seq        INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts         TEXT NOT NULL,
+    producer   TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    actor      TEXT NOT NULL,
+    payload    TEXT NOT NULL,
+    prev_hash  TEXT NOT NULL,
+    entry_hash TEXT NOT NULL UNIQUE
+);
+CREATE INDEX IF NOT EXISTS ix_events_type_ts ON trusted_events(event_type, ts);
+CREATE INDEX IF NOT EXISTS ix_events_actor   ON trusted_events(actor, ts);
+
+CREATE TABLE IF NOT EXISTS agent_claims (
+    seq          INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts           TEXT NOT NULL,
+    producer     TEXT NOT NULL,
+    account_id   TEXT NOT NULL,
+    execution_id TEXT,
+    claim_type   TEXT NOT NULL,
+    payload      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_claims_type_ts ON agent_claims(claim_type, ts);
+CREATE INDEX IF NOT EXISTS ix_claims_account_ts ON agent_claims(account_id, ts);
+
+-- Populated from research.fetch events. This is what makes the citation
+-- cross-check a cheap indexed lookup rather than a table scan of JSON.
+-- account_id comes from the event payload; a fetch with no account_id is
+-- indexed but can never satisfy an account's citation check.
+CREATE TABLE IF NOT EXISTS fetch_index (
+    url_normalized TEXT NOT NULL,
+    account_id     TEXT,
+    seq            INTEGER NOT NULL REFERENCES trusted_events(seq),
+    ts             TEXT NOT NULL,
+    status         INTEGER,
+    content_hash   TEXT,
+    body_key       TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_fetch_account_url ON fetch_index(account_id, url_normalized);
+
+CREATE TABLE IF NOT EXISTS export_state (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+"""
+
+
+class LogService:
+    def __init__(self, config: Config) -> None:
+        # Before touching the database: a misconfigured production service
+        # must not create or open the ledger at all.
+        check_writer_uid_separation(config)
+        self.config = config
+        self.db = connect(config.paths.ledger_db)
+        self.db.executescript(SCHEMA)
+        self._append_lock = asyncio.Lock()
+        self._storage: Storage = build_storage(
+            config.section("storage"), config.paths.worm_dir
+        )
+        self._export_interval = int(
+            config.section("storage").get("worm_export_interval_seconds", 3600)
+        )
+
+    # -- chain head ------------------------------------------------------
+
+    def _head_hash(self, conn=None) -> str:
+        row = (conn or self.db).execute(
+            "SELECT entry_hash FROM trusted_events ORDER BY seq DESC LIMIT 1"
+        ).fetchone()
+        return row["entry_hash"] if row else GENESIS_HASH
+
+    # -- caller identity -------------------------------------------------
+
+    def _producer(self, ctx: CallContext, claimed: Any) -> str:
+        """Who wrote this row, from the kernel's answer rather than the message.
+
+        A uid that belongs to exactly one role is recorded as that role, and the
+        caller's label is ignored. A uid shared by several roles (every role in
+        development) cannot be pinned down, so the caller's label is kept but
+        marked unverified, redacted and length-capped.
+        """
+        roles = [role for role, uid in self.config.service_uids.items() if uid == ctx.uid]
+        if len(roles) == 1:
+            return roles[0].value
+        label = default_redactor.scrub_text(str(claimed or "unknown"))[:MAX_PRODUCER_LABEL]
+        return UNVERIFIED_PRODUCER_PREFIX + label
+
+    # -- verbs -----------------------------------------------------------
+
+    async def append(self, ctx: CallContext, args: dict[str, Any]) -> dict[str, Any]:
+        producer = self._producer(ctx, args.get("producer"))
+        event_type = str(args.get("event_type") or "")
+        # Actor is a free-text label: scrubbed, not refused, so an authority
+        # event is never lost because its actor looked like a credential.
+        actor = default_redactor.scrub_text(str(args.get("actor") or "SYSTEM"))
+        payload = args.get("payload") or {}
+
+        if not event_type:
+            raise RpcError("bad_request", "event_type required")
+        if not EVENT_TYPE_RE.fullmatch(event_type):
+            raise RpcError("bad_request", "event_type must be lowercase dotted words")
+        _scrub_identifier(event_type, "event_type")
+        if not isinstance(payload, dict):
+            raise RpcError("bad_request", "payload must be an object")
+
+        # The uid check is the kernel's answer, not the caller's: a service that
+        # may write events in general still cannot write the authority record.
+        role = reserved_role(event_type)
+        if role is not None and ctx.uid != self.config.uid(role):
+            raise RpcError("denied", f"event type reserved for {role.value} service")
+
+        # Redact again here, not only in the client. A caller that forgets (or
+        # a compromised one that deliberately skips it) must not be able to
+        # write a secret into the permanent record.
+        payload = default_redactor.scrub(payload)
+
+        async with self._append_lock:
+            # Head and timestamp are read inside the IMMEDIATE transaction, so
+            # the chain cannot fork and ts order follows seq order even if a
+            # second writer ever opened this database.
+            with transaction(self.db) as conn:
+                ts = utc_now()
+                prev = self._head_hash(conn)
+                digest = entry_hash(
+                    prev_hash=prev,
+                    ts=ts,
+                    producer=producer,
+                    event_type=event_type,
+                    actor=actor,
+                    payload=payload,
+                )
+                cursor = conn.execute(
+                    "INSERT INTO trusted_events "
+                    "(ts, producer, event_type, actor, payload, prev_hash, entry_hash) "
+                    "VALUES (?,?,?,?,?,?,?)",
+                    (
+                        ts,
+                        producer,
+                        event_type,
+                        actor,
+                        json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str),
+                        prev,
+                        digest,
+                    ),
+                )
+                seq = cursor.lastrowid
+
+                if event_type == FETCH_EVENT_TYPE and payload.get("url"):
+                    account_id = payload.get("account_id")
+                    conn.execute(
+                        "INSERT INTO fetch_index "
+                        "(url_normalized, account_id, seq, ts, status, content_hash, body_key) "
+                        "VALUES (?,?,?,?,?,?,?)",
+                        (
+                            normalize_url(str(payload["url"])),
+                            account_id if isinstance(account_id, str) and account_id else None,
+                            seq,
+                            ts,
+                            payload.get("status"),
+                            payload.get("content_hash"),
+                            payload.get("body_key"),
+                        ),
+                    )
+
+        return {"seq": seq, "entry_hash": digest, "ts": ts}
+
+    async def append_claim(self, ctx: CallContext, args: dict[str, Any]) -> dict[str, Any]:
+        """Record something an agent asserted. Deliberately not hash-chained: this
+        stream carries no authority, so its integrity is not load-bearing.
+
+        The claim must name the account it came from. The relaying service gets
+        that from token introspection; this service cannot check it, and only
+        records it.
+        """
+        payload = args.get("payload") or {}
+        if not isinstance(payload, dict):
+            raise RpcError("bad_request", "payload must be an object")
+        account_id = args.get("account_id")
+        if not isinstance(account_id, str) or not account_id:
+            raise RpcError("bad_request", "account_id required")
+        _scrub_identifier(account_id, "account_id")
+        execution_id = args.get("execution_id")
+        if execution_id is not None:
+            if not isinstance(execution_id, str) or not execution_id:
+                raise RpcError("bad_request", "execution_id must be a non-empty string")
+            _scrub_identifier(execution_id, "execution_id")
+        ts = utc_now()
+        with transaction(self.db) as conn:
+            cursor = conn.execute(
+                "INSERT INTO agent_claims "
+                "(ts, producer, account_id, execution_id, claim_type, payload) "
+                "VALUES (?,?,?,?,?,?)",
+                (
+                    ts,
+                    self._producer(ctx, args.get("producer")),
+                    account_id,
+                    execution_id,
+                    default_redactor.scrub_text(str(args.get("claim_type") or "unspecified")),
+                    json.dumps(
+                        default_redactor.scrub(payload),
+                        sort_keys=True,
+                        separators=(",", ":"),
+                        default=str,
+                    ),
+                ),
+            )
+        return {"seq": cursor.lastrowid, "ts": ts}
+
+    async def query(self, ctx: CallContext, args: dict[str, Any]) -> list[dict[str, Any]]:
+        limit = _bounded_limit(args.get("limit"), 100, MAX_QUERY_LIMIT)
+        clauses: list[str] = []
+        params: list[Any] = []
+
+        if args.get("event_type"):
+            clauses.append("event_type = ?")
+            params.append(str(args["event_type"]))
+        if args.get("event_type_prefix"):
+            clauses.append("event_type LIKE ?")
+            params.append(f"{args['event_type_prefix']}%")
+        if args.get("actor"):
+            clauses.append("actor = ?")
+            params.append(str(args["actor"]))
+        if args.get("since"):
+            clauses.append("ts >= ?")
+            params.append(str(args["since"]))
+        if args.get("after_seq"):
+            clauses.append("seq > ?")
+            params.append(int(args["after_seq"]))
+
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        order = "ASC" if args.get("ascending") else "DESC"
+        rows = self.db.execute(
+            f"SELECT * FROM trusted_events {where} ORDER BY seq {order} LIMIT ?",
+            (*params, limit),
+        ).fetchall()
+
+        return [
+            {
+                "seq": row["seq"],
+                "ts": row["ts"],
+                "producer": row["producer"],
+                "event_type": row["event_type"],
+                "actor": row["actor"],
+                "payload": json.loads(row["payload"]),
+                "entry_hash": row["entry_hash"],
+            }
+            for row in rows
+        ]
+
+    async def fetched_urls(self, ctx: CallContext, args: dict[str, Any]) -> dict[str, Any]:
+        """Citation cross-check.
+
+        Given URLs an account cited as evidence, report which ones that same
+        account actually fetched. A citation that was never fetched is either
+        hallucinated or laundered from somewhere else — including from another
+        account's fetches — and whoever reviews the work should see it before
+        approving anything built on it.
+        """
+        urls = args.get("urls") or []
+        if not isinstance(urls, list):
+            raise RpcError("bad_request", "urls must be a list")
+        if len(urls) > 200:
+            raise RpcError("bad_request", "too many urls")
+        account_id = args.get("account_id")
+        if not isinstance(account_id, str) or not account_id:
+            raise RpcError("bad_request", "account_id required")
+
+        result: dict[str, Any] = {}
+        for raw in urls:
+            key = str(raw)
+            row = self.db.execute(
+                "SELECT ts, status, content_hash, body_key FROM fetch_index "
+                "WHERE account_id = ? AND url_normalized = ? ORDER BY seq DESC LIMIT 1",
+                (account_id, normalize_url(key)),
+            ).fetchone()
+            result[key] = (
+                {
+                    "fetched": True,
+                    "ts": row["ts"],
+                    "status": row["status"],
+                    "content_hash": row["content_hash"],
+                    "body_key": row["body_key"],
+                }
+                if row
+                else {"fetched": False}
+            )
+        return result
+
+    async def verify(self, ctx: CallContext, args: dict[str, Any]) -> dict[str, Any]:
+        """Re-derive the hash chain over a window and report the first break.
+
+        The start of the window is anchored: its first entry must
+        be `from_seq` itself, and must link to the entry before it (or to the
+        genesis hash). Otherwise deleting the entry a check starts at would go
+        unnoticed. Deleting entries from the *end* of the log is not detectable
+        here; compare `stats.head_hash` with the WORM export for that.
+        """
+        try:
+            start = int(args.get("from_seq") or 1)
+        except (TypeError, ValueError):
+            raise RpcError("bad_request", "from_seq must be an integer") from None
+        if start < 1:
+            raise RpcError("bad_request", "from_seq must be >= 1")
+        limit = _bounded_limit(args.get("limit"), MAX_QUERY_LIMIT, MAX_VERIFY_LIMIT)
+
+        if start == 1:
+            anchor = GENESIS_HASH
+        else:
+            before = self.db.execute(
+                "SELECT entry_hash FROM trusted_events WHERE seq = ?", (start - 1,)
+            ).fetchone()
+            if before is None:
+                return {
+                    "ok": False,
+                    "first_bad_seq": start - 1,
+                    "reason": f"anchor entry {start - 1} missing",
+                    "checked": 0,
+                }
+            anchor = before["entry_hash"]
+
+        rows = self.db.execute(
+            "SELECT * FROM trusted_events WHERE seq >= ? ORDER BY seq ASC LIMIT ?",
+            (start, limit),
+        ).fetchall()
+
+        entries = [
+            {
+                "seq": row["seq"],
+                "ts": row["ts"],
+                "producer": row["producer"],
+                "event_type": row["event_type"],
+                "actor": row["actor"],
+                "payload": row["payload"],
+                "prev_hash": row["prev_hash"],
+                "entry_hash": row["entry_hash"],
+            }
+            for row in rows
+        ]
+        ok, bad_seq, reason = verify_chain(
+            entries, expected_first_seq=start, expected_prev_hash=anchor
+        )
+        return {"ok": ok, "first_bad_seq": bad_seq, "reason": reason, "checked": len(entries)}
+
+    async def stats(self, ctx: CallContext, args: dict[str, Any]) -> dict[str, Any]:
+        events = self.db.execute("SELECT COUNT(*) AS n FROM trusted_events").fetchone()["n"]
+        claims = self.db.execute("SELECT COUNT(*) AS n FROM agent_claims").fetchone()["n"]
+        exported = self.db.execute(
+            "SELECT value FROM export_state WHERE key = 'last_exported_seq'"
+        ).fetchone()
+        return {
+            "trusted_events": events,
+            "agent_claims": claims,
+            "last_exported_seq": int(exported["value"]) if exported else 0,
+            "head_hash": self._head_hash(),
+        }
+
+    # -- WORM export -----------------------------------------------------
+
+    def export_pending(self) -> int:
+        """Copy un-exported entries to object storage. Returns the count."""
+        row = self.db.execute(
+            "SELECT value FROM export_state WHERE key = 'last_exported_seq'"
+        ).fetchone()
+        last = int(row["value"]) if row else 0
+
+        rows = self.db.execute(
+            "SELECT * FROM trusted_events WHERE seq > ? ORDER BY seq ASC LIMIT 10000",
+            (last,),
+        ).fetchall()
+        if not rows:
+            return 0
+
+        lines = [
+            json.dumps(
+                {
+                    "seq": r["seq"], "ts": r["ts"], "producer": r["producer"],
+                    "event_type": r["event_type"], "actor": r["actor"],
+                    "payload": json.loads(r["payload"]),
+                    "prev_hash": r["prev_hash"], "entry_hash": r["entry_hash"],
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            for r in rows
+        ]
+        first_seq, last_seq = rows[0]["seq"], rows[-1]["seq"]
+        key = f"trusted_events/{first_seq:012d}-{last_seq:012d}.jsonl"
+        locator = self._storage.put(
+            key, ("\n".join(lines) + "\n").encode("utf-8"), content_type="application/x-ndjson"
+        )
+
+        with transaction(self.db) as conn:
+            conn.execute(
+                "INSERT INTO export_state (key, value) VALUES ('last_exported_seq', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (str(last_seq),),
+            )
+        log.info("exported %d entries (seq %d..%d) to %s", len(rows), first_seq, last_seq, locator)
+        return len(rows)
+
+    async def _export_loop(self) -> None:
+        while True:
+            await asyncio.sleep(self._export_interval)
+            try:
+                self.export_pending()
+            except Exception:
+                log.exception("WORM export failed; entries remain queued")
+
+    # -- wiring ----------------------------------------------------------
+
+    def build_server(self) -> RpcServer:
+        cfg = self.config
+        writers = cfg.uids(*WRITER_ROLES)
+        readers = writers | {cfg.uid(Role.LOG)}
+
+        policy = UidPolicy(
+            verb_uids={
+                "append": writers,
+                "append_claim": cfg.uids(Role.INFER, Role.CAP, Role.FETCH),
+                "query": readers,
+                "fetched_urls": cfg.uids(Role.CAP, Role.DASH),
+                "verify": cfg.uids(Role.DASH),
+                "stats": cfg.uids(Role.DASH, Role.KILLSWITCH),
+            }
+        )
+        return RpcServer(
+            cfg.paths.log_socket,
+            handlers={
+                "append": self.append,
+                "append_claim": self.append_claim,
+                "query": self.query,
+                "fetched_urls": self.fetched_urls,
+                "verify": self.verify,
+                "stats": self.stats,
+            },
+            policy=policy,
+        )
+
+
+async def main() -> None:
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s"
+    )
+    config = get_config()
+    config.paths.ensure()
+
+    service = LogService(config)
+    server = service.build_server()
+    await server.start()
+    log.info("log service ready: %s", config.paths.ledger_db)
+
+    asyncio.create_task(service._export_loop())
+    await server.serve_forever()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

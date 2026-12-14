@@ -73,7 +73,9 @@ The agents cannot change these limits themselves.
 - Source IP restrictions provide an additional check.
 - The system can be frozen in an emergency.
 - Only authorized administrators can unfreeze it.
-- Authority events are sent to the Trusted Log interface.
+- Authority events are recorded in the
+  [Trusted Log](trusted-log.md). Only this service
+  can write them there.
 
 ## API
 
@@ -111,9 +113,22 @@ As of December 9, 2026:
 - Local service startup verified.
 - TLS configuration enforcement tested.
 
+As of December 14, 2026:
+
+- Connected to the Trusted Log. Integration tests
+  check that authority actions are recorded in order,
+  with the right accounts, without secrets, and in a
+  hash chain that verifies.
+- 116 automated tests passed in the full suite.
+
 ## Limitations
 
-- Trusted Log integration is pending.
+- If the Trusted Log is unavailable, authority actions
+  still succeed but their log events are lost. A
+  Transactional Outbox is planned to fix this; see the
+  [Trusted Log roadmap](trusted-log-roadmap.md).
+- Delegation and revocation over HTTP are not yet
+  covered by Trusted Log integration tests.
 - Production deployment has not been verified.
 - End-to-end HTTPS and service access controls
   still require integration testing.

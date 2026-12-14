@@ -1,10 +1,12 @@
 """Object storage for fetch bodies, inference transcripts, and WORM log export.
 
 Two backends behind one interface. The local backend is for development and for
-the on-host staging copy; the S3 backend is where immutability actually lives —
-`object_lock` on the bucket is what makes an exported log entry unalterable,
-including by us. The hash chain in `hashchain.py` only *detects* tampering; this
-is what prevents it.
+the on-host staging copy; its files are ordinary, writable files. The S3 backend
+gives an unalterable copy only if the bucket itself has object lock with a
+default retention period: this code neither sets retention on the objects it
+writes nor checks the bucket. The `object_lock` config value only suppresses a
+warning. Whatever the backend, an exported copy protects only entries that
+were exported, and only in the form they had when exported.
 """
 
 from __future__ import annotations
@@ -59,9 +61,10 @@ class LocalStorage(Storage):
 class S3Storage(Storage):
     """S3-compatible backend (DigitalOcean Spaces, Backblaze B2, AWS S3).
 
-    Object lock is a *bucket* setting, not a per-request one — this class does
-    not create the bucket, so verify lock is enabled on it before relying on
-    immutability. See infrastructure/README for the provisioning step.
+    This class neither creates the bucket nor sets object-lock retention on
+    the objects it writes, so immutability depends entirely on the bucket's
+    default retention being configured. Verify that before relying on it.
+    (The provisioning guide this used to point to is not in this repository.)
     """
 
     def __init__(
