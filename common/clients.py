@@ -58,15 +58,29 @@ class LogClient:
             log.exception("TRUSTED LOG APPEND FAILED type=%s actor=%s", event_type, actor)
             return None
 
-    async def agent_claim(self, claim_type: str, payload: dict[str, Any]) -> int | None:
-        """Record something the agent said. Never authoritative, never merged with
-        trusted events."""
+    async def agent_claim(
+        self,
+        claim_type: str,
+        payload: dict[str, Any],
+        *,
+        account_id: str,
+        execution_id: str | None = None,
+    ) -> int | None:
+        """Record something an agent said. Never authoritative, never merged with
+        trusted events.
+
+        `account_id` is required: with more than one agent, a claim nobody can
+        attribute is useless for analysis. The calling service supplies it from
+        its own token introspection, never from the agent's message.
+        """
         scrubbed = default_redactor.scrub(payload)
         try:
             result = await self._rpc.call(
                 "append_claim",
                 producer=self.producer,
                 claim_type=claim_type,
+                account_id=account_id,
+                execution_id=execution_id,
                 payload=scrubbed,
             )
             return result.get("seq")
@@ -77,10 +91,12 @@ class LogClient:
     async def query(self, **kwargs: Any) -> list[dict[str, Any]]:
         return await self._rpc.call("query", **kwargs)
 
-    async def fetch_log_contains(self, urls: list[str]) -> dict[str, bool]:
-        """Citation cross-check support: which of these URLs were actually
-        fetched through the research proxy?"""
-        return await self._rpc.call("fetched_urls", urls=urls)
+    async def fetch_log_contains(
+        self, urls: list[str], *, account_id: str
+    ) -> dict[str, dict[str, Any]]:
+        """Citation cross-check support: which of these URLs did this account
+        actually fetch through the research proxy?"""
+        return await self._rpc.call("fetched_urls", urls=urls, account_id=account_id)
 
 
 # --------------------------------------------------------------------------

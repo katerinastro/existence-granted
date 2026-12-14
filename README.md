@@ -32,7 +32,7 @@ any particular model, provider, runtime, or framework.
 | Module | Status |
 |---|---|
 | [Account & Authority](docs/account-and-authority.md) | Initial implementation |
-| Trusted Log | Planned |
+| [Trusted Log](docs/trusted-log.md) | Initial implementation |
 | Balance & Transactions | Planned |
 | Messaging | Planned |
 | Resources | Planned |
