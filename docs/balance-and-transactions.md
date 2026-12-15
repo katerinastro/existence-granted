@@ -1,14 +1,17 @@
 # Balance & Transactions (Phase 1: local store)
 
 **Status: Phase 1 store, plus opt-in Trusted Log delivery
-(synthetic integration only), awaiting test run and owner
-review (December 15, 2026).** Not integrated with Account
-& Authority or the Gateway. Not production-ready. Not
-deployed.
+and opt-in, read-only account reads bound to Account &
+Authority identity (synthetic integration only), awaiting
+test run and owner review (December 15, 2026).** No
+monetary operation is reachable through Account &
+Authority. Not integrated with the Gateway. Not
+production-ready. Not deployed.
 
 Code: `control-plane/services/balance_service/`.
 Tests: `tests/test_balance_store.py`,
-`tests/test_balance_log_integration.py`.
+`tests/test_balance_log_integration.py`,
+`tests/test_balance_account_reads.py`.
 
 ## What exists
 
@@ -239,6 +242,137 @@ and does not enable delivery.
 See [Trusted Log](trusted-log.md) for the Balance
 producer role and who may read monetary records.
 
+### Account-scoped reads (opt-in, read-only)
+
+`account_reads.py` lets an account read its own balances
+and receipts, identified by Account & Authority. It is
+internal and free. It is read-only and has no verb for
+setup, issuance or any monetary change.
+
+**Who is asking.** Account & Authority decides identity
+and access. The Balance store decides amounts.
+
+- The caller presents a `balance_read` token. Balance
+  asks Auth's existing `introspect` verb, as the Balance
+  uid over the auth socket, whether the token is valid
+  for `balance_read` from the given source IP.
+- Only the `account_id` Auth returns is used. It becomes
+  the store's `TrustedCaller.principal`, with no
+  capabilities (never `system`) and no actor.
+- The execution id, display name and wallet (Balance
+  account) id are never used as the identity. No request
+  argument can name or override it; unexpected arguments
+  are refused before Auth is asked.
+- The store's existing checks decide access: the wallet
+  owner (`owner_ref`) for balances; the initiator for
+  receipts by request id; the initiator, payer owner or
+  payee owner for operations. A wallet is linked to an
+  account by opening it with `owner_ref` set to the Auth
+  account id (setup, unchanged).
+
+**Verbs** (`build_read_server`; arguments `token`,
+`source_ip`, plus one of the following):
+
+| Verb | Argument | Returns |
+|---|---|---|
+| `account_balance` | `account_id` (wallet) | one of the caller's own balances |
+| `account_receipt` | `request_id` | the receipt of the caller's own request |
+| `account_operation` | `operation_id` | an operation the caller took part in |
+
+**Response contract.** Amounts are exact integers of
+subunits, never floats, with the asset's `precision`.
+
+- Balance: `account_id`, `asset_code`, `precision`,
+  `posted`, `held`, `available`.
+- Receipt, for any participant: `operation_id`,
+  `op_type`, `asset_code`, `precision`, `amount`,
+  `payer_account_id`, `payee_account_id`,
+  `compensates_operation_id`, `created_at`, and
+  `relation` (`initiator`, `payer`, `payee`). Captures
+  and voids also have `hold_amount` and `released_amount`.
+- The initiator also gets `request_id`, `category`,
+  `refs` and `hold_id`.
+- Never returned: owner refs, the initiator or actor
+  principal, posting ids, event ids, funding refs,
+  request digests, tokens or any credential. A
+  counterparty sees the payer's and payee's wallet ids,
+  but not the other account's identity, its request id,
+  category or references.
+- Receipts are read from the stored, immutable receipt,
+  so the same question gets the same answer across
+  repeats, replays and restarts.
+
+**Errors** (stable codes): `unauthorized` (missing,
+unknown, revoked or expired token, wrong capability or
+source IP, system frozen; the reason is not given),
+`auth_unavailable` (Auth could not be asked; nothing is
+read), `not_found` (unknown, or not the caller's: the two
+cannot be told apart), `bad_request`,
+`balance_unavailable`, `denied` (not enabled, or an
+unknown verb).
+
+Reads are allowed while throttled and refused while
+frozen. A freeze revokes every token, and unfreezing does
+not revive them.
+
+**Read-only connection.** The interface only accepts a
+store opened with `BalanceStore.open_read_only`. That
+connection never creates or migrates a database (a
+missing file or another schema version is refused), sets
+SQLite's `query_only`, and refuses setup and monetary
+methods (`NotAuthorized`). Reads write no event and
+change no row.
+
+**Enablement.** Off unless configured explicitly, for
+both the Balance process and Auth:
+
+    service_users:
+      balance: <unix user the Balance process runs as>
+    balance:
+      account_reads: true
+
+The flag must be the boolean `true`. Both sides read it
+through `common.config.balance_account_reads_enabled`.
+With it, and only with it:
+
+- Auth's owner verb `issue_token` accepts the
+  `balance_read` capability (prefix `cpbrd_`, bound to an
+  account and execution). Token refresh never mints it,
+  so no automatic credential delivery includes it.
+- The Balance uid may call Auth's `introspect`, and no
+  other Auth verb. A uid that is only the Balance reader
+  may introspect `balance_read` tokens only; any other
+  capability is answered `capability_not_permitted`
+  without reading anything.
+- In production, `BalanceAccountReads` also refuses if
+  the Balance uid is shared with another role or the
+  process does not run as it.
+
+`build_read_server` needs the internal caller role(s)
+named explicitly. There is no default caller, and nothing
+in the repository starts this server. The shipped
+`control_plane.yaml` does not enable account reads, and
+no token is issued automatically.
+
+**Limits of this step.**
+
+- Development mode (one shared uid) shows the plumbing
+  over real sockets, not isolation. In that mode the
+  Balance uid is also an ordinary introspect reader. The
+  uid rules are tested with synthetic uids only.
+- No listing of an account's wallets: the caller must
+  know the wallet id.
+- No history or statement queries, no pagination.
+- Wallet ids of counterparties are visible to
+  participants by design. If they must be private, that
+  needs a separate decision.
+- Not a distributed transaction: Auth and Balance are
+  asked separately. A token revoked just after it was
+  checked can still complete one read.
+- Owner refs written before this step are compared as
+  plain strings; nothing checks that they are Auth
+  account ids.
+
 ### Future production provisioning (not done)
 
 Nothing below has been created or deployed. Before this
@@ -268,14 +402,22 @@ can run in production, operations would need to:
 The store trusts the `TrustedCaller` context it is given.
 Its capability and ownership checks only limit what each
 caller may do. They are not authentication or
-authorization security. Verified identity and
-authorization must come from a future service boundary.
+authorization security. For account-scoped reads, the
+context is built from Auth-verified identity (see
+"Account-scoped reads"). For every other method, verified
+identity and authorization must still come from a future
+service boundary.
 
 ## Not in this phase
 
 - RPC or network access (beyond the opt-in log
-  delivery), deployment, provisioned service users
-- integration with Auth or the Gateway; spend grants
+  delivery and the opt-in read interface), deployment,
+  provisioned service users
+- any monetary operation through Auth or the Gateway:
+  transfer, funding, hold, capture or settlement APIs;
+  spend grants or new spending authorization
+- agent-facing or external endpoints for reads; choosing
+  the internal caller of the read interface
 - an owner-facing status verb for delivery
 - separately authorized Provenance projections of
   monetary records (Provenance must not get raw log
@@ -290,7 +432,21 @@ authorization must come from a future service boundary.
 
 - **Verified caller identity and authorization** at the
   service boundary (Account & Authority) before any
-  method is reachable from outside the store.
+  setup or monetary method is reachable from outside
+  the store. Account-scoped reads have it (opt-in);
+  nothing else does.
+- **Next steps for reads**, each needing separate
+  approval: naming the internal caller (a future
+  gateway) and its uid; provisioning the Balance user
+  and enabling `balance.account_reads` for both
+  processes; a process entry point that starts the read
+  server; listing an account's own wallets; and an
+  owner-facing way to issue `balance_read` tokens to an
+  execution.
+- **Generic paid services, cross-service monetary
+  coordination and external settlement** are later,
+  separately approved stages. Nothing here implies a
+  distributed transaction between Auth and Balance.
 - **Trusted Log delivery in production.** The relay, the
   Balance producer role and the reserved `balance.`
   namespace exist in code and are tested with synthetic

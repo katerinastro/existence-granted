@@ -1,9 +1,12 @@
 """Balance & Transactions, Phase 1: local authoritative monetary store.
 
-A standalone SQLite double-entry ledger. No RPC, no network, no live data and
-no integration with Account & Authority or the Gateway. Committed events can
-be sent to the Trusted Log afterwards by the opt-in delivery in delivery.py;
-the store itself never waits on, or depends on, the log.
+A standalone SQLite double-entry ledger. No network, no live data and no
+integration with the Gateway. Committed events can be sent to the Trusted Log
+afterwards by the opt-in delivery in delivery.py; the store itself never waits
+on, or depends on, the log. Account-scoped READS can be bound to verified
+Account & Authority identity by the opt-in, read-only interface in
+account_reads.py (on a connection from open_read_only); no monetary operation
+is reachable through it.
 It is meant to be the only authoritative monetary store in this design; its
 database is a logical, separate file, not a new deployed service.
 
@@ -438,15 +441,57 @@ def _check_balance_state(kind: str, posted: int, held: int, account_id: str) -> 
 
 
 class BalanceStore:
+    #: True for a connection opened with open_read_only().
+    read_only: bool = False
+
     def __init__(self, path: str | Path, *, default_precision: int = DEFAULT_PRECISION) -> None:
         self.default_precision = check_precision(default_precision)
         self.path = Path(path)
+        self.read_only = False
         self.db = connect(self.path)
         try:
             self._init_schema()
         except BaseException:
             self.db.close()
             raise
+
+    @classmethod
+    def open_read_only(cls, path: str | Path) -> "BalanceStore":
+        """A query-only connection to an existing, current Balance database.
+
+        For the account-read interface (account_reads.py). Never creates,
+        migrates or writes anything: a missing file or another schema version
+        is refused, setup and monetary methods refuse with NotAuthorized, and
+        SQLite itself refuses any write on the connection (`query_only`).
+        The scoped read methods (get_balance, get_receipt, get_operation,
+        get_hold) and their access checks are the same as on a writable store.
+        """
+        path = Path(path)
+        if not path.is_file():
+            raise SchemaError("balance database does not exist")
+        store = cls.__new__(cls)
+        store.default_precision = DEFAULT_PRECISION
+        store.path = path
+        store.read_only = True
+        # Not common.dbutil.connect: that sets the journal mode, which can
+        # write to the file. query_only is set before anything else runs.
+        store.db = sqlite3.connect(str(path), isolation_level=None, timeout=30.0)
+        store.db.row_factory = sqlite3.Row
+        try:
+            store.db.execute("PRAGMA query_only = ON")
+            store.db.execute("PRAGMA foreign_keys = ON")
+            store.db.execute("PRAGMA busy_timeout = 30000")
+            version = store.db.execute("PRAGMA user_version").fetchone()[0]
+            if version != SCHEMA_VERSION:
+                raise SchemaError(f"unsupported balance schema version {version}")
+        except BaseException:
+            store.db.close()
+            raise
+        return store
+
+    def _require_writable(self) -> None:
+        if self.read_only:
+            raise NotAuthorized("this Balance store connection is read-only")
 
     def close(self) -> None:
         self.db.close()
@@ -509,6 +554,7 @@ class BalanceStore:
     ) -> dict[str, Any]:
         """Define an asset and its issuance account. Idempotent for identical
         parameters; precision and max_supply can never change afterwards."""
+        self._require_writable()
         _require(caller, CAP_SETUP)
         asset_code = _check_asset_code(asset_code)
         precision = self.default_precision if precision is None else check_precision(precision)
@@ -554,6 +600,7 @@ class BalanceStore:
         kind: str = KIND_AGENT,
     ) -> dict[str, Any]:
         """Open an agent or system account. A new account starts at zero."""
+        self._require_writable()
         _require(caller, CAP_SETUP)
         account_id = _check_id(account_id, "account_id")
         if account_id.startswith(ISSUANCE_PREFIX):
@@ -616,6 +663,7 @@ class BalanceStore:
         """Idempotent execution: replay check and the operation itself run in
         one BEGIN IMMEDIATE transaction, so two concurrent requests with the
         same id cannot both post."""
+        self._require_writable()
         request_id = _check_id(request_id, "request_id")
         digest = _digest(op_type, {**body, "actor": caller.acting})
         with transaction(self.db) as conn:

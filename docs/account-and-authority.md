@@ -295,6 +295,28 @@ Changes that have never been recorded and still are not:
 - Settlement of non-inference (fetch) spend.
 - Renaming an account (not reachable through the service).
 
+### Balance account reads (opt-in)
+
+Off by default. When `service_users.balance` is set and
+`balance.account_reads` is the boolean `true` (see
+[Balance & Transactions](balance-and-transactions.md),
+"Account-scoped reads"):
+
+- The owner's `issue_token` accepts the `balance_read`
+  capability. Such a token is bound to an account and an
+  execution, like the others, and is revoked by freeze,
+  `revoke_all_tokens` and `revoke_execution_credentials`.
+  `/token/refresh` never mints it.
+- The Balance uid may call `introspect`, and nothing
+  else. If that uid has no other reader role, it may
+  only ask about `balance_read` tokens.
+
+This service still decides identity; it is never told
+about balances. Nothing else changes: other verbs, uid
+rules, token types, budgets and audit events are as
+before. Without the setting, `balance_read` is an unknown
+capability and the Balance uid can call no verb.
+
 ## Example
 
 Suppose Account A has permission to spend up to $100

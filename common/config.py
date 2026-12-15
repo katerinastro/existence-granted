@@ -211,6 +211,32 @@ def balance_log_delivery_enabled(config: Config) -> bool:
     return section.get(BALANCE_DELIVERY_FLAG) is True
 
 
+#: Where the Balance account-read opt-in lives: `balance.account_reads`.
+BALANCE_ACCOUNT_READS_FLAG = "account_reads"
+
+#: The dedicated, read-only token capability for own-account Balance reads.
+#: Owner-issued only, and only while account reads are enabled; never minted
+#: by token refresh. See docs/balance-and-transactions.md.
+BALANCE_READ_CAPABILITY = "balance_read"
+
+
+def balance_account_reads_enabled(config: Config) -> bool:
+    """True only when account-scoped Balance reads are switched on.
+
+    Same shape as balance_log_delivery_enabled: the optional Balance role is
+    configured (`service_users.balance`) and `balance.account_reads` is the
+    boolean `true`. Anything else answers False. Never raises: Auth uses
+    this to decide whether the Balance uid may call `introspect` and whether
+    `balance_read` tokens may be issued, and must fail closed.
+    """
+    if not config.has_role(Role.BALANCE):
+        return False
+    section = config.raw.get(BALANCE_SECTION)
+    if not isinstance(section, dict):
+        return False
+    return section.get(BALANCE_ACCOUNT_READS_FLAG) is True
+
+
 
 def tls_options(config: Config, host: str) -> dict[str, Any]:
     tls = config.section("tls")

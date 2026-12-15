@@ -55,6 +55,15 @@ TOKEN_PREFIXES = {
 }
 REFRESH_PREFIX = "cprfr"
 
+#: Token capabilities that exist only when the service explicitly enables
+#: them (AuthService passes `optional_capabilities` to issue_token). They are
+#: not in TOKEN_PREFIXES, so refresh_access_tokens can never mint them: no
+#: automatic credential delivery includes them. Each must be bound to an
+#: account and an execution. "balance_read" = common.config.BALANCE_READ_CAPABILITY.
+OPTIONAL_TOKEN_PREFIXES = {
+    "balance_read": "cpbrd",
+}
+
 STATE_ACTIVE = "ACTIVE"
 STATE_THROTTLED = "THROTTLED"
 STATE_FROZEN = "FROZEN"
@@ -598,6 +607,7 @@ class AuthStore:
         conn: sqlite3.Connection | None = None,
         audit: AuditHook | None = None,
         deny_if_frozen: bool = False,
+        optional_capabilities: frozenset[str] = frozenset(),
     ) -> dict[str, Any]:
         """Issue a capability token.
 
@@ -606,10 +616,21 @@ class AuthStore:
         tokens that exist when it commits, so a check made before this
         transaction could let a token be issued just after a freeze and
         survive it.
+
+        `optional_capabilities` names the OPTIONAL_TOKEN_PREFIXES capabilities
+        the caller has explicitly enabled; any other optional capability is
+        refused. An optional-capability token must be bound to an account and
+        an execution.
         """
-        if capability not in TOKEN_PREFIXES:
+        if capability in TOKEN_PREFIXES:
+            prefix = TOKEN_PREFIXES[capability]
+        elif capability in OPTIONAL_TOKEN_PREFIXES and capability in optional_capabilities:
+            if account_id is None or execution_id is None:
+                raise ValueError(f"{capability} tokens must be bound to an account and execution")
+            prefix = OPTIONAL_TOKEN_PREFIXES[capability]
+        else:
             raise ValueError(f"unknown capability {capability!r}")
-        secret = f"{TOKEN_PREFIXES[capability]}_{secrets.token_urlsafe(32)}"
+        secret = f"{prefix}_{secrets.token_urlsafe(32)}"
         token_id = secrets.token_hex(8)
         now = datetime.now(timezone.utc)
         expires = now + timedelta(seconds=ttl_seconds or self.token_ttl)

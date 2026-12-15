@@ -29,7 +29,14 @@ from fastapi import FastAPI, Header, Request
 from fastapi.responses import JSONResponse
 
 from common.clients import LogClient
-from common.config import Config, Role, get_config, tls_options
+from common.config import (
+    BALANCE_READ_CAPABILITY,
+    Config,
+    Role,
+    balance_account_reads_enabled,
+    get_config,
+    tls_options,
+)
 from common.sockrpc import CallContext, RpcError, RpcServer, UidPolicy
 
 from common.dbutil import transaction
@@ -138,6 +145,21 @@ class AuthService:
         self.throttle_reasons = _reason_set(
             auth_cfg.get("throttle_on"), DEFAULT_THROTTLE_REASONS
         )
+        # Account-scoped Balance reads (opt-in, off by default). When enabled,
+        # and only then: the owner may issue `balance_read` tokens, and the
+        # Balance uid may call `introspect` (no other verb). A uid that is
+        # ONLY the Balance reader may introspect `balance_read` tokens only.
+        # See docs/balance-and-transactions.md, "Account-scoped reads".
+        self.introspect_reader_uids = frozenset(config.uids(
+            Role.INFER, Role.FETCH, Role.CAP, Role.PKG, Role.DASH, Role.KILLSWITCH
+        ))
+        if balance_account_reads_enabled(config):
+            self.balance_reader_uid: int | None = config.uid(Role.BALANCE)
+            self.optional_token_capabilities = frozenset({BALANCE_READ_CAPABILITY})
+        else:
+            self.balance_reader_uid = None
+            self.optional_token_capabilities = frozenset()
+
         overlap = self.freeze_reasons & self.throttle_reasons
         if overlap:
             # Freeze wins, but a config that asks for both is a mistake worth
@@ -232,7 +254,27 @@ class AuthService:
 
     # -- service verbs (read-only authority questions) -------------------
 
+    def _balance_reader_only(self, ctx: CallContext) -> bool:
+        """The caller is the enabled Balance reader and holds no other
+        introspect permission. (In development every role shares one uid,
+        so this never applies there.)"""
+        return (
+            self.balance_reader_uid is not None
+            and ctx.uid == self.balance_reader_uid
+            and ctx.uid not in self.introspect_reader_uids
+        )
+
     async def introspect(self, ctx: CallContext, args: dict[str, Any]) -> dict[str, Any]:
+        if (
+            self._balance_reader_only(ctx)
+            and args.get("capability") != BALANCE_READ_CAPABILITY
+        ):
+            # Least privilege: the Balance reader learns nothing about other
+            # credentials. Nothing is read, written or logged.
+            return {
+                "valid": False, "reason": "capability_not_permitted", "capability": None,
+                "agent_id": None, "token_id": None, "system_state": "UNKNOWN",
+            }
         token = args.get("token")
         if not isinstance(token, str) or not token:
             return {
@@ -552,7 +594,7 @@ class AuthService:
 
     async def issue_token(self, ctx: CallContext, args: dict[str, Any]) -> dict[str, Any]:
         capability = str(args.get("capability") or "")
-        if capability not in TOKEN_PREFIXES:
+        if capability not in TOKEN_PREFIXES and capability not in self.optional_token_capabilities:
             raise RpcError("bad_request", f"unknown capability {capability!r}")
         if self.store.system_state()["state"] == STATE_FROZEN:
             raise RpcError("frozen", "cannot issue tokens while frozen")
@@ -583,6 +625,7 @@ class AuthService:
                 ),
                 # The check above is a fast path; this one is authoritative.
                 deny_if_frozen=True,
+                optional_capabilities=self.optional_token_capabilities,
             )
         except SystemFrozen:
             raise RpcError("frozen", "cannot issue tokens while frozen") from None
@@ -682,6 +725,10 @@ class AuthService:
             Role.INFER, Role.FETCH, Role.CAP, Role.PKG, Role.DASH, Role.KILLSWITCH
         )
         owner = cfg.uids(Role.DASH)
+        introspectors = set(readers)
+        if self.balance_reader_uid is not None:
+            # Opt-in only (balance.account_reads); `introspect` and nothing else.
+            introspectors.add(self.balance_reader_uid)
 
         handlers = {
             "introspect": self.introspect,
@@ -713,7 +760,7 @@ class AuthService:
         }
         policy = UidPolicy(
             verb_uids={
-                "introspect": readers,
+                "introspect": introspectors,
                 "system_state": readers,
                 "grants": readers,
                 "limits": readers,
