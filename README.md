@@ -33,7 +33,7 @@ any particular model, provider, runtime, or framework.
 |---|---|
 | [Account & Authority](docs/account-and-authority.md) | Initial implementation |
 | [Trusted Log](docs/trusted-log.md) | Initial implementation |
-| [Balance & Transactions](docs/balance-and-transactions.md) | Phase 1 local store (not integrated) |
+| [Balance & Transactions](docs/balance-and-transactions.md) | Phase 1 local store; opt-in read-only account reads (not deployed) |
 | Messaging | Planned |
 | Resources | Planned |
 | Lifecycle | Planned |

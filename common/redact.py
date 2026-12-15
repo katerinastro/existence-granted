@@ -54,7 +54,7 @@ SENSITIVE_KEYS = frozenset(
 
 _PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"sk-ant-[A-Za-z0-9_\-]{16,}"),          # Anthropic
-    re.compile(r"(?:a001[a-z]{0,4}|cp(?:inf|fch|cap|pkg|git|rfr))_[A-Za-z0-9_\-]{16,}"),  # our capability tokens
+    re.compile(r"(?:a001[a-z]{0,4}|cp(?:inf|fch|cap|pkg|git|rfr|brd))_[A-Za-z0-9_\-]{16,}"),  # our capability tokens
     re.compile(r"AKIA[0-9A-Z]{16}"),                     # AWS access key id
     re.compile(r"gh[pousr]_[A-Za-z0-9]{16,}"),           # GitHub
     re.compile(r"xox[baprs]-[A-Za-z0-9\-]{10,}"),        # Slack
