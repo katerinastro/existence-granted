@@ -318,10 +318,13 @@ not revive them.
 **Read-only connection.** The interface only accepts a
 store opened with `BalanceStore.open_read_only`. That
 connection never creates or migrates a database (a
-missing file or another schema version is refused), sets
-SQLite's `query_only`, and refuses setup and monetary
-methods (`NotAuthorized`). Reads write no event and
-change no row.
+missing file or another schema version is refused), is
+opened by SQLite in read-only URI mode (`file:...?mode=ro`,
+path percent-encoded), sets `query_only` on top as
+defence in depth, and refuses setup and monetary methods
+(`NotAuthorized`). Switching `query_only` off on that
+connection still leaves it unable to write. Reads write
+no event and change no row.
 
 **Enablement.** Off unless configured explicitly, for
 both the Balance process and Auth:
@@ -344,12 +347,23 @@ With it, and only with it:
   may introspect `balance_read` tokens only; any other
   capability is answered `capability_not_permitted`
   without reading anything.
+- Auth enforces the opt-in when it receives a token, not
+  only when it issues one: while it is off, `introspect`
+  answers `capability_not_enabled` for `balance_read`, so
+  tokens issued while it was on are refused. A
+  `balance_read` token is valid only while its
+  account/execution binding is still current and not
+  blocked.
 - In production, `BalanceAccountReads` also refuses if
   the Balance uid is shared with another role or the
-  process does not run as it.
+  process does not run as it. Auth checks the same
+  exclusivity independently and, if the uid is shared,
+  refuses the opt-in as if it were absent.
 
 `build_read_server` needs the internal caller role(s)
-named explicitly. There is no default caller, and nothing
+named explicitly. Each must be a configured role other
+than Balance; in production each caller role's uid must
+also belong to that role only. There is no default caller, and nothing
 in the repository starts this server. The shipped
 `control_plane.yaml` does not enable account reads, and
 no token is issued automatically.

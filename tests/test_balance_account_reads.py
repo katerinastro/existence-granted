@@ -341,6 +341,59 @@ def test_production_requires_a_dedicated_balance_uid(config):
     assert "shared" in str(excinfo.value)
 
 
+async def test_auth_refuses_the_opt_in_in_production_with_a_shared_balance_uid(config):
+    uids = distinct_uids()
+    readers = {uids[r] for r in (Role.INFER, Role.FETCH, Role.CAP, Role.PKG, Role.DASH,
+                                 Role.KILLSWITCH)}
+    shared = dict(uids)
+    shared[Role.BALANCE] = uids[Role.CAP]
+    log_shared = dict(uids)
+    log_shared[Role.BALANCE] = uids[Role.LOG]  # not an introspect reader, still shared
+
+    exclusive = enable(dataclasses.replace(config, mode=Mode.PRODUCTION, service_uids=uids))
+    auth = AuthService(exclusive)
+    try:
+        assert auth.balance_reader_uid == uids[Role.BALANCE]
+        assert auth.optional_token_capabilities == frozenset({BALANCE_READ_CAPABILITY})
+    finally:
+        auth.store.db.close()
+
+    for service_uids in (shared, log_shared):
+        cfg = enable(dataclasses.replace(config, mode=Mode.PRODUCTION, service_uids=service_uids))
+        auth = AuthService(cfg)
+        try:
+            # Exactly as if the setting were absent.
+            assert auth.balance_reader_uid is None
+            assert auth.optional_token_capabilities == frozenset()
+            assert auth.build_server().policy.verb_uids["introspect"] == readers
+            with transaction(auth.store.db) as conn:
+                account_id = create_account(conn, created_by="OWNER")
+                execution_id = create_execution(
+                    conn, account_id=account_id, resource_id=RESOURCE_ID,
+                )
+            with pytest.raises(RpcError) as excinfo:
+                await auth.issue_token(ctx(cfg, Role.DASH), {
+                    "capability": BALANCE_READ_CAPABILITY, "account_id": account_id,
+                    "execution_id": execution_id, "bound_ip": IP,
+                })
+            assert excinfo.value.code == "bad_request"
+            result = await auth.introspect(ctx(cfg, Role.DASH), {
+                "token": "cpbrd_" + "x" * 43, "capability": BALANCE_READ_CAPABILITY,
+                "source_ip": IP,
+            })
+            assert (result["valid"], result["reason"]) == (False, "capability_not_enabled")
+        finally:
+            auth.store.db.close()
+
+    # Development keeps the shared-uid plumbing (see "Limits of this step").
+    dev = enable(dataclasses.replace(config, service_uids=shared))
+    auth = AuthService(dev)
+    try:
+        assert auth.balance_reader_uid == uids[Role.CAP]
+    finally:
+        auth.store.db.close()
+
+
 def test_balance_read_tokens_are_never_minted_automatically(config, tmp_path):
     cfg = enable(dataclasses.replace(config, service_uids=distinct_uids()))
     auth = AuthService(cfg)
@@ -612,6 +665,90 @@ async def test_freeze_stops_reads_and_unfreeze_does_not_revive_tokens(world):
     assert view["account_id"] == "wallet-b"
 
 
+@pytest.mark.parametrize("balance_section", [None, {"account_reads": False},
+                                             {"account_reads": "true"}])
+async def test_auth_refuses_previously_issued_tokens_once_not_enabled(world, balance_section):
+    # Same Auth database; the tokens were issued while reads were enabled.
+    cfg = without_balance(world.cfg)
+    if balance_section is not None:
+        cfg = dataclasses.replace(cfg, raw={**cfg.raw, "balance": balance_section})
+    disabled = AuthService(cfg)
+    try:
+        for role in (Role.DASH, Role.INFER, Role.FETCH, Role.CAP, Role.PKG, Role.KILLSWITCH):
+            result = await disabled.introspect(ctx(cfg, role), {
+                "token": world.alice.token, "capability": BALANCE_READ_CAPABILITY,
+                "source_ip": IP,
+            })
+            assert result["valid"] is False, role
+            assert result["reason"] == "capability_not_enabled"
+            assert result.get("account_id") is None and result.get("execution_id") is None
+
+        # Even through a uid that Auth's policy still lets introspect (in
+        # development the Balance reader shares it), the read is refused.
+        reads = BalanceAccountReads(
+            world.reader, world.cfg, authority=DirectAuth(disabled, ctx(cfg, Role.DASH)),
+        )
+        with pytest.raises(RpcError) as excinfo:
+            await reads.account_balance(ctx(world.cfg, Role.DASH), {
+                "token": world.alice.token, "source_ip": IP, "account_id": "wallet-a",
+            })
+        assert excinfo.value.code == "unauthorized"
+    finally:
+        disabled.store.db.close()
+
+    # Nothing was revoked or written: the enabled Auth still accepts them.
+    view = await read(world, "account_balance", world.alice, account_id="wallet-a")
+    assert view["account_id"] == "wallet-a"
+
+
+async def test_auth_revalidates_the_binding_of_stored_tokens(world):
+    auth, cfg, db = world.auth, world.cfg, world.auth.store.db
+
+    async def introspect(who):
+        return await auth.introspect(ctx(cfg, Role.BALANCE), {
+            "token": who.token, "capability": BALANCE_READ_CAPABILITY, "source_ip": IP,
+        })
+
+    # Execution blocked, token row itself left unrevoked.
+    with transaction(db) as conn:
+        conn.execute(
+            "UPDATE execution_environments SET credentials_blocked = 1 WHERE execution_id = ?",
+            (world.alice.execution_id,),
+        )
+    # A row with no binding at all.
+    with transaction(db) as conn:
+        conn.execute(
+            "UPDATE tokens SET account_id = NULL, execution_id = NULL "
+            "WHERE capability = ? AND account_id = ?",
+            (BALANCE_READ_CAPABILITY, world.bob.account_id),
+        )
+    # A row bound to another account's execution.
+    with transaction(db) as conn:
+        conn.execute(
+            "UPDATE tokens SET execution_id = ? WHERE capability = ? AND account_id = ?",
+            (world.alice.execution_id, BALANCE_READ_CAPABILITY, world.carol.account_id),
+        )
+
+    for who, wallet in ((world.alice, "wallet-a"), (world.bob, "wallet-b"),
+                        (world.carol, "wallet-c")):
+        result = await introspect(who)
+        assert (result["valid"], result["reason"]) == (False, "invalid_binding"), who
+        assert result.get("account_id") is None
+        err = await read_error(world, "account_balance", who, account_id=wallet)
+        assert (err.code, err.detail) == ("unauthorized", "")
+
+    # Restoring the execution restores Alice's (unrevoked, correctly bound)
+    # token, so the check is on current state, not a one-way flag.
+    with transaction(db) as conn:
+        conn.execute(
+            "UPDATE execution_environments SET credentials_blocked = 0 WHERE execution_id = ?",
+            (world.alice.execution_id,),
+        )
+    assert (await introspect(world.alice))["valid"] is True
+    # Carol's token stays refused: its execution belongs to Alice's account.
+    assert (await introspect(world.carol))["reason"] == "invalid_binding"
+
+
 async def test_unreachable_or_unwilling_auth_fails_closed(world, tmp_path):
     down = BalanceAccountReads(
         world.reader, world.cfg, authority=AuthClient(tmp_path / "missing" / "auth.sock"),
@@ -696,6 +833,50 @@ async def test_read_only_store_refuses_every_write(world, tmp_path):
     assert empty.stat().st_size == 0
 
 
+async def test_read_only_store_is_read_only_without_query_only(world):
+    ro = world.reader
+    before = snapshot(world.writer)
+    assert ro.db.execute("PRAGMA query_only").fetchone()[0] == 1
+    # Defence in depth removed: the connection itself (mode=ro) still refuses.
+    ro.db.execute("PRAGMA query_only = OFF")
+    try:
+        assert ro.db.execute("PRAGMA query_only").fetchone()[0] == 0
+        for sql in (
+            "CREATE TABLE synthetic_probe (x INTEGER)",
+            "UPDATE balances SET held = held",
+            "DELETE FROM audit_outbox",
+            "INSERT INTO assets (asset_code) VALUES ('PROBE')",
+        ):
+            with pytest.raises(sqlite3.OperationalError) as excinfo:
+                ro.db.execute(sql)
+            assert "readonly" in str(excinfo.value), sql
+        # Reads still work.
+        assert ro.db.execute("SELECT COUNT(*) FROM accounts").fetchone()[0] > 0
+    finally:
+        ro.db.execute("PRAGMA query_only = ON")
+    assert snapshot(world.writer) == before
+    assert world.writer.verify()["ok"] is True
+
+
+def test_read_only_uri_is_built_from_an_escaped_path(tmp_path):
+    # URI metacharacters in the path must not add or drop parameters.
+    odd = tmp_path / "odd ?mode=rwc&x=1#%41 dir" / "balance.db"
+    odd.parent.mkdir(parents=True)
+    BalanceStore(odd).close()
+    siblings = sorted(p.name for p in tmp_path.iterdir())
+    reader = BalanceStore.open_read_only(odd)
+    try:
+        assert reader.db.execute("PRAGMA user_version").fetchone()[0] > 0
+        reader.db.execute("PRAGMA query_only = OFF")
+        with pytest.raises(sqlite3.OperationalError) as excinfo:
+            reader.db.execute("CREATE TABLE synthetic_probe (x INTEGER)")
+        assert "readonly" in str(excinfo.value)
+    finally:
+        reader.close()
+    # Nothing was created next to it (e.g. a truncated "odd " database).
+    assert sorted(p.name for p in tmp_path.iterdir()) == siblings
+
+
 async def test_read_server_exposes_only_read_verbs_to_named_callers(world, tmp_path):
     with pytest.raises(ConfigError):
         build_read_server(world.reads, tmp_path / "r.sock", caller_roles=())
@@ -709,6 +890,55 @@ async def test_read_server_exposes_only_read_verbs_to_named_callers(world, tmp_p
     for verb in ("transfer", "issue", "hold", "capture", "void", "compensate",
                  "define_asset", "open_account"):
         assert not policy.known_verb(verb)
+
+    # Balance can never be named as a caller of its own read interface, and
+    # only real roles are accepted.
+    for roles in ((Role.BALANCE,), (Role.DASH, Role.BALANCE), ("dash",)):
+        with pytest.raises(ConfigError):
+            build_read_server(world.reads, tmp_path / "r.sock", caller_roles=roles)
+
+
+def test_read_server_caller_roles_must_be_exclusive_in_production(world, tmp_path):
+    uids = distinct_uids()
+    balance_uid = uids[Role.BALANCE]
+
+    def prod_reads(service_uids):
+        cfg = dataclasses.replace(world.cfg, mode=Mode.PRODUCTION, service_uids=service_uids)
+        return BalanceAccountReads(
+            world.reader, cfg, authority=world.authority, process_uid=balance_uid,
+        )
+
+    policy = build_read_server(
+        prod_reads(uids), tmp_path / "r.sock", caller_roles=(Role.DASH,),
+    ).policy
+    for role in Role:
+        for verb in READ_VERBS:
+            assert policy.allows(verb, uids[role]) is (role is Role.DASH)
+
+    # A caller role whose uid also belongs to another role is refused, in
+    # either direction of the sharing.
+    shared = dict(uids)
+    shared[Role.DASH] = uids[Role.KILLSWITCH]
+    reads = prod_reads(shared)
+    for caller in (Role.DASH, Role.KILLSWITCH):
+        with pytest.raises(ConfigError) as excinfo:
+            build_read_server(reads, tmp_path / "r.sock", caller_roles=(caller,))
+        assert "shared" in str(excinfo.value)
+    with pytest.raises(ConfigError):
+        build_read_server(reads, tmp_path / "r.sock", caller_roles=(Role.CAP, Role.DASH))
+    # Unaffected roles are still accepted.
+    assert build_read_server(
+        reads, tmp_path / "r.sock", caller_roles=(Role.CAP,),
+    ).policy.allows("account_balance", uids[Role.CAP])
+
+    # A caller sharing the Balance uid: the reader itself refuses to exist.
+    with_balance = dict(uids)
+    with_balance[Role.DASH] = balance_uid
+    with pytest.raises(ConfigError):
+        prod_reads(with_balance)
+    for roles in ((Role.BALANCE,), ("dash",)):
+        with pytest.raises(ConfigError):
+            build_read_server(prod_reads(uids), tmp_path / "r.sock", caller_roles=roles)
 
 
 # --------------------------------------------------------------------------

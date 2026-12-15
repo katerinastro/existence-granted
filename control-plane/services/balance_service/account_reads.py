@@ -8,7 +8,8 @@ to: one of its own balances, the receipt of one of its own requests, and an
 operation it took part in (initiator, payer owner or payee owner). Nothing
 else: no setup, issuance, transfer, hold, capture, void, compensation,
 funding or settlement is reachable from here, and the store connection used
-is query-only (BalanceStore.open_read_only).
+is opened read-only by SQLite (`mode=ro` URI) with `query_only` on top
+(BalanceStore.open_read_only).
 
 Identity
 --------
@@ -57,12 +58,16 @@ Enablement (off by default; nothing changes for an existing config)
 
 Read by common.config.balance_account_reads_enabled, the same predicate Auth
 uses to allow the Balance uid to call `introspect` and the owner to issue
-`balance_read` tokens. In production the Balance uid must belong to no other
-role and be the uid this process runs as. No server is started anywhere:
+`balance_read` tokens. Auth enforces the opt-in itself when it receives an
+introspection: while it is off, every `balance_read` token, including one
+issued while it was on, is invalid, and a valid one must still have a
+current, unblocked account/execution binding. In production the Balance uid
+must belong to no other role (checked here and, independently, by Auth) and
+be the uid this process runs as. No server is started anywhere:
 build_read_server needs the internal caller role(s) named explicitly, and
-choosing them (a future gateway) is a separate, later decision. In
-development every role shares one uid, which shows the plumbing, not
-isolation.
+choosing them (a future gateway) is a separate, later decision; in
+production each caller role's uid must be exclusive too. In development
+every role shares one uid, which shows the plumbing, not isolation.
 """
 
 from __future__ import annotations
@@ -329,11 +334,32 @@ def build_read_server(
 ) -> RpcServer:
     """A unix-socket server for the three read verbs, reachable only from the
     explicitly named internal caller role(s). There is no default caller and
-    nothing starts this server; see the module docstring."""
+    nothing starts this server; see the module docstring.
+
+    Every caller role must be configured and must not be Balance itself. In
+    production each caller role's uid must also be exclusive to that role
+    (shared with no other role, the Balance reader included), so the kernel
+    uid identifies exactly the caller that was authorized."""
     roles = tuple(caller_roles)
     if not roles:
         raise ConfigError("name the internal caller role(s) of the Balance read interface")
-    uids = reads.config.uids(*roles)
+    config = reads.config
+    for role in roles:
+        if not isinstance(role, Role):
+            raise ConfigError(f"not a service role: {role!r}")
+        if role is Role.BALANCE:
+            raise ConfigError("the Balance service cannot be a caller of its own read interface")
+        if not config.has_role(role):
+            raise ConfigError(f"caller role {role.value} has no configured service user")
+        if config.is_production:
+            uid = config.uid(role)
+            others = sorted(r.value for r in config.roles_of_uid(uid) if r is not role)
+            if others:
+                raise ConfigError(
+                    f"Refusing the Balance read interface in production: caller role "
+                    f"{role.value} uid {uid} is shared with {', '.join(others)}"
+                )
+    uids = config.uids(*roles)
     handlers = {
         "account_balance": reads.account_balance,
         "account_receipt": reads.account_receipt,

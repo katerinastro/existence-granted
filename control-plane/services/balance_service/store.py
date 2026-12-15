@@ -462,7 +462,10 @@ class BalanceStore:
         For the account-read interface (account_reads.py). Never creates,
         migrates or writes anything: a missing file or another schema version
         is refused, setup and monetary methods refuse with NotAuthorized, and
-        SQLite itself refuses any write on the connection (`query_only`).
+        SQLite itself refuses any write on the connection: the file is opened
+        in read-only URI mode (`mode=ro`, SQLITE_OPEN_READONLY), and
+        `query_only` is set on top as defence in depth. Turning query_only
+        off does not make the connection writable.
         The scoped read methods (get_balance, get_receipt, get_operation,
         get_hold) and their access checks are the same as on a writable store.
         """
@@ -474,8 +477,11 @@ class BalanceStore:
         store.path = path
         store.read_only = True
         # Not common.dbutil.connect: that sets the journal mode, which can
-        # write to the file. query_only is set before anything else runs.
-        store.db = sqlite3.connect(str(path), isolation_level=None, timeout=30.0)
+        # write to the file. as_uri() percent-encodes the path, so `?`, `#`
+        # or `%` in a directory name cannot inject or drop URI parameters;
+        # mode=ro also means a missing file is never created.
+        uri = f"{path.resolve().as_uri()}?mode=ro"
+        store.db = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=30.0)
         store.db.row_factory = sqlite3.Row
         try:
             store.db.execute("PRAGMA query_only = ON")

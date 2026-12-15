@@ -40,10 +40,16 @@ from common.config import (
 from common.sockrpc import CallContext, RpcError, RpcServer, UidPolicy
 
 from common.dbutil import transaction
-from .accounts import create_account, create_execution, get_account
+from .accounts import (
+    create_account,
+    create_execution,
+    get_account,
+    validate_credential_binding,
+)
 from .authority_inputs import InvalidAuthorityInput, check_amount
 from .outbox import BoundAuditHook, OutboxRelay, audit_hook, enqueue
 from .store import (
+    OPTIONAL_TOKEN_PREFIXES,
     STATE_FROZEN,
     TOKEN_PREFIXES,
     AuthStore,
@@ -153,12 +159,25 @@ class AuthService:
         self.introspect_reader_uids = frozenset(config.uids(
             Role.INFER, Role.FETCH, Role.CAP, Role.PKG, Role.DASH, Role.KILLSWITCH
         ))
+        # In production the Balance uid must be exclusive: if it belongs to
+        # any other role the opt-in is refused here (fail closed: no extra
+        # introspect permission, no `balance_read` issuance or validation),
+        # whatever the Balance side does.
+        self.balance_reader_uid: int | None = None
+        self.optional_token_capabilities: frozenset[str] = frozenset()
         if balance_account_reads_enabled(config):
-            self.balance_reader_uid: int | None = config.uid(Role.BALANCE)
-            self.optional_token_capabilities = frozenset({BALANCE_READ_CAPABILITY})
-        else:
-            self.balance_reader_uid = None
-            self.optional_token_capabilities = frozenset()
+            reader_uid = config.uid(Role.BALANCE)
+            shared = sorted(
+                r.value for r in config.roles_of_uid(reader_uid) if r is not Role.BALANCE
+            )
+            if config.is_production and shared:
+                log.error(
+                    "Refusing Balance account reads in production: the Balance uid %s "
+                    "is shared with %s", reader_uid, ", ".join(shared),
+                )
+            else:
+                self.balance_reader_uid = reader_uid
+                self.optional_token_capabilities = frozenset({BALANCE_READ_CAPABILITY})
 
         overlap = self.freeze_reasons & self.throttle_reasons
         if overlap:
@@ -264,6 +283,33 @@ class AuthService:
             and ctx.uid not in self.introspect_reader_uids
         )
 
+    def _revalidate_optional(self, result: dict[str, Any]) -> dict[str, Any]:
+        """Re-check a stored optional-capability token (`balance_read`)
+        against current state before calling it valid: the capability is
+        still enabled, and its account/execution binding is still present,
+        consistent and not blocked. A token issued earlier is never trusted
+        on the strength of its row alone."""
+        def refused(reason: str) -> dict[str, Any]:
+            return {
+                "valid": False, "reason": reason, "capability": None,
+                "agent_id": None, "token_id": None,
+                "system_state": result["system_state"],
+            }
+
+        if result["capability"] not in self.optional_token_capabilities:
+            return refused("capability_not_enabled")
+        account_id, execution_id = result.get("account_id"), result.get("execution_id")
+        if not (isinstance(account_id, str) and account_id
+                and isinstance(execution_id, str) and execution_id):
+            return refused("invalid_binding")
+        try:
+            validate_credential_binding(
+                self.store.db, account_id=account_id, execution_id=execution_id,
+            )
+        except ValueError:
+            return refused("invalid_binding")
+        return result
+
     async def introspect(self, ctx: CallContext, args: dict[str, Any]) -> dict[str, Any]:
         if (
             self._balance_reader_only(ctx)
@@ -275,6 +321,19 @@ class AuthService:
                 "valid": False, "reason": "capability_not_permitted", "capability": None,
                 "agent_id": None, "token_id": None, "system_state": "UNKNOWN",
             }
+        requested = str(args.get("capability") or "")
+        if (
+            requested in OPTIONAL_TOKEN_PREFIXES
+            and requested not in self.optional_token_capabilities
+        ):
+            # Explicit opt-in is enforced here, at the receiving boundary, not
+            # only at issuance: while the capability is not enabled, no token
+            # of it (including one issued while it was) is valid for anyone.
+            # Nothing is read, written or logged.
+            return {
+                "valid": False, "reason": "capability_not_enabled", "capability": None,
+                "agent_id": None, "token_id": None, "system_state": "UNKNOWN",
+            }
         token = args.get("token")
         if not isinstance(token, str) or not token:
             return {
@@ -283,9 +342,11 @@ class AuthService:
             }
         result = self.store.introspect(
             token,
-            capability=str(args.get("capability") or ""),
+            capability=requested,
             source_ip=args.get("source_ip"),
         )
+        if result["valid"] and result["capability"] in OPTIONAL_TOKEN_PREFIXES:
+            result = self._revalidate_optional(result)
         if not result["valid"]:
             await self.log.event(
                 "auth.token_rejected",

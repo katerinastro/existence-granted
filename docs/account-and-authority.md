@@ -310,12 +310,29 @@ Off by default. When `service_users.balance` is set and
 - The Balance uid may call `introspect`, and nothing
   else. If that uid has no other reader role, it may
   only ask about `balance_read` tokens.
+- `introspect` re-checks a stored `balance_read` token
+  before calling it valid: its account/execution binding
+  must still be present, consistent and not blocked
+  (otherwise `invalid_binding`).
+- In production the Balance uid must belong to no other
+  role. If it is shared, this service refuses the opt-in
+  (logged as an error): it behaves exactly as if the
+  setting were absent.
 
 This service still decides identity; it is never told
 about balances. Nothing else changes: other verbs, uid
 rules, token types, budgets and audit events are as
 before. Without the setting, `balance_read` is an unknown
-capability and the Balance uid can call no verb.
+capability and the Balance uid can call no verb. The
+opt-in is enforced where tokens are received, not only
+where they are issued: `introspect` answers
+`capability_not_enabled` to any caller asking about
+`balance_read`, without reading anything, so a token
+issued while reads were enabled is invalid while they are
+not. (Tokens are not revoked by switching the setting
+off; if it is switched on again before they expire, they
+are accepted again. Revoke them explicitly if that is not
+wanted.)
 
 ## Example
 
