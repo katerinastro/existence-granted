@@ -60,6 +60,25 @@ claimed: claiming re-checks the state, the credential
 and the grant. Neither check can recall an action that
 was already sent before the freeze.
 
+### State checks and throttle expiry
+
+Every decision that depends on the system state reads it
+inside the same write transaction as the change it
+allows: reservations, claims, rate consumption, token
+refresh, delegation and owner token issue. A missing
+state record counts as frozen. Only a freeze denies these
+actions; a throttle does not, as before.
+
+- A throttle ends on its own when its time runs out. The
+  change back to active is made only if the system is
+  still throttled and the time has still run out when the
+  change is saved. A freeze, unfreeze or new throttle
+  saved in the meantime is kept.
+- A freeze never ends on its own. Only the owner's
+  `unfreeze` ends it, as before.
+- A new throttle never shortens a throttle that is still
+  running. It can only extend it.
+
 ### Numerical inputs
 
 Spend ceilings, invocation counts, grant durations,
@@ -391,6 +410,21 @@ As of December 15, 2026, pre-integration hardening
   - a negative rate cost or meter amount reduced
     recorded usage.
 - No schema change. Existing data is not migrated.
+
+As of December 15, 2026, state consistency follow-up
+(pending test run and owner review):
+
+- State checks for rate consumption, delegation and owner
+  token issue are made inside the transaction that makes
+  the change (see "State checks and throttle expiry").
+- Throttle expiry cannot replace a state saved after it
+  was read, and a new throttle never shortens a running
+  one.
+- Behaviour changes: rate consumption with no state
+  record is refused as `frozen`, as reservations already
+  were. Delegation refused by the in-transaction check
+  returns 423 `frozen`, the same answer as the earlier
+  check. No schema or configuration change.
 
 ## Limitations
 

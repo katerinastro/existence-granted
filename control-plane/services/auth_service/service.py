@@ -36,7 +36,14 @@ from common.dbutil import transaction
 from .accounts import create_account, create_execution, get_account
 from .authority_inputs import InvalidAuthorityInput, check_amount
 from .outbox import BoundAuditHook, OutboxRelay, audit_hook, enqueue
-from .store import STATE_FROZEN, TOKEN_PREFIXES, AuthStore, Limits, limits_from_config
+from .store import (
+    STATE_FROZEN,
+    TOKEN_PREFIXES,
+    AuthStore,
+    Limits,
+    SystemFrozen,
+    limits_from_config,
+)
 
 log = logging.getLogger(__name__)
 
@@ -574,7 +581,11 @@ class AuthService:
                 audit=audit_hook(
                     "auth.token_issued", actor=str(args.get("actor") or "OWNER"),
                 ),
+                # The check above is a fast path; this one is authoritative.
+                deny_if_frozen=True,
             )
+        except SystemFrozen:
+            raise RpcError("frozen", "cannot issue tokens while frozen") from None
         except ValueError:
             raise RpcError("bad_request", "Invalid credential binding") from None
         await self.relay.flush()
@@ -856,6 +867,9 @@ def build_http_app(service: AuthService) -> FastAPI:
                     )
                 result = service._with_audit_outcome(result, hook)
 
+        except SystemFrozen:
+            # Same answer as the fast-path check above.
+            return JSONResponse({"error": "frozen"}, status_code=423)
         except (ValueError, TypeError, OverflowError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
 

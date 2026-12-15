@@ -42,6 +42,10 @@ from contextlib import nullcontext
 
 log = logging.getLogger(__name__)
 
+
+class SystemFrozen(ValueError):
+    """Refused because the system is frozen, checked under the write lock."""
+
 TOKEN_PREFIXES = {
     "infer": "cpinf",
     "fetch": "cpfch",
@@ -422,28 +426,63 @@ class AuthStore:
             (key, value, utc_now(), reason),
         )
 
-    def system_state(self) -> dict[str, Any]:
-        row = self._get_state_row("state")
+    @staticmethod
+    def _read_state(conn: sqlite3.Connection) -> tuple[dict[str, Any], bool]:
+        """The stored state, and whether it is a throttle that has run out.
+
+        Pure read: no transition is made here.
+        """
+        row = conn.execute(
+            "SELECT value, reason FROM system_state WHERE key='state'"
+        ).fetchone()
         state = row["value"] if row else STATE_ACTIVE
         reason = row["reason"] if row else None
 
         if state == STATE_THROTTLED:
-            until = self._get_state_row("throttle_until")
-            if until and until["value"] < utc_now():
-                # Throttles expire on their own. Freezes never do -- that
-                # asymmetry is deliberate: a throttle is a self-correcting
-                # response to suspicious behaviour, a freeze is an OWNER
-                # decision to stop.
-                with transaction(self.db) as conn:
-                    self._set_state("state", STATE_ACTIVE, "throttle expired", conn)
-                return {"state": STATE_ACTIVE, "reason": "throttle expired", "until": None}
+            until = conn.execute(
+                "SELECT value FROM system_state WHERE key='throttle_until'"
+            ).fetchone()
+            expired = until is not None and until["value"] < utc_now()
             return {
                 "state": STATE_THROTTLED,
                 "reason": reason,
                 "until": until["value"] if until else None,
-            }
+            }, expired
 
-        return {"state": state, "reason": reason, "until": None}
+        return {"state": state, "reason": reason, "until": None}, False
+
+    def system_state(self) -> dict[str, Any]:
+        view, expired = self._read_state(self.db)
+        if not expired:
+            return view
+
+        # Throttles expire on their own. Freezes never do -- that asymmetry
+        # is deliberate: a throttle is a self-correcting response to
+        # suspicious behaviour, a freeze is an OWNER decision to stop.
+        #
+        # The expiry is a conditional transition made under the write lock.
+        # The read above is only a hint: a freeze, unfreeze or new throttle
+        # may have committed since. Previously ACTIVE was written
+        # unconditionally, so a freeze committed between the read and this
+        # write was overwritten -- an automatic unfreeze.
+        with transaction(self.db) as conn:
+            view, expired = self._read_state(conn)
+            if not expired:
+                return view
+            self._set_state("state", STATE_ACTIVE, "throttle expired", conn)
+        return {"state": STATE_ACTIVE, "reason": "throttle expired", "until": None}
+
+    @staticmethod
+    def _frozen_under_lock(conn: sqlite3.Connection) -> bool:
+        """Authoritative freeze check; call inside a write transaction.
+
+        A missing state row counts as frozen (fails closed), as in reserve,
+        claim_reservation and refresh_access_tokens.
+        """
+        row = conn.execute(
+            "SELECT value FROM system_state WHERE key='state'"
+        ).fetchone()
+        return row is None or row["value"] == STATE_FROZEN
 
     # Every mutating method below takes an optional `audit` hook. When given,
     # it is called inside the method's own transaction, on the same
@@ -518,8 +557,11 @@ class AuthStore:
         denial-of-service switch it has no business holding.
         """
         duration = seconds or self.throttle_seconds
-        until = (datetime.now(timezone.utc) + timedelta(seconds=duration)).isoformat()
-        result = {"state": STATE_THROTTLED, "until": until, "reason": reason}
+        # Same format as utc_now(), which the expiry check compares against
+        # as a string.
+        until = (
+            datetime.now(timezone.utc) + timedelta(seconds=duration)
+        ).isoformat(timespec="microseconds")
         with transaction(self.db) as conn:
             # Read under the write lock, so a freeze committed by anyone else
             # cannot be overwritten by this throttle.
@@ -532,6 +574,15 @@ class AuthStore:
                 current = {"state": STATE_FROZEN, "reason": row["reason"], "until": None}
                 self._restrictive_audit(conn, audit, dict(current), action="throttle")
                 return current
+            if row is not None and row["value"] == STATE_THROTTLED:
+                # A throttle only restricts, so a new one never shortens a
+                # throttle that is still running.
+                existing = conn.execute(
+                    "SELECT value FROM system_state WHERE key='throttle_until'"
+                ).fetchone()
+                if existing is not None and existing["value"] > until:
+                    until = existing["value"]
+            result = {"state": STATE_THROTTLED, "until": until, "reason": reason}
             self._set_state("state", STATE_THROTTLED, reason, conn)
             self._set_state("throttle_until", until, reason, conn)
             self._restrictive_audit(conn, audit, dict(result), action="throttle")
@@ -546,7 +597,16 @@ class AuthStore:
         execution_id: str | None = None,
         conn: sqlite3.Connection | None = None,
         audit: AuditHook | None = None,
+        deny_if_frozen: bool = False,
     ) -> dict[str, Any]:
+        """Issue a capability token.
+
+        `deny_if_frozen` raises SystemFrozen when the system is frozen,
+        checked inside the insert's transaction. A freeze revokes only the
+        tokens that exist when it commits, so a check made before this
+        transaction could let a token be issued just after a freeze and
+        survive it.
+        """
         if capability not in TOKEN_PREFIXES:
             raise ValueError(f"unknown capability {capability!r}")
         secret = f"{TOKEN_PREFIXES[capability]}_{secrets.token_urlsafe(32)}"
@@ -558,6 +618,8 @@ class AuthStore:
             transaction(self.db)
             if conn is None else nullcontext(conn)
         ) as conn:
+            if deny_if_frozen and self._frozen_under_lock(conn):
+                raise SystemFrozen("System frozen")
             if account_id is not None or execution_id is not None:
                 validate_credential_binding(
                     conn,
@@ -916,6 +978,12 @@ class AuthStore:
             raise InvalidAuthorityInput("Invalid duration") from None
 
         with transaction(self.db) as conn:
+            # The HTTP handler checks the state before reading the body; that
+            # read is not authoritative. A freeze committed after it is
+            # caught here, so no grant is delegated after a freeze.
+            if self._frozen_under_lock(conn):
+                raise SystemFrozen("System frozen")
+
             chain = self._grant_chain(conn, parent_grant_id)
             if not chain:
                 raise ValueError("Inactive parent grant")
@@ -1716,11 +1784,14 @@ class AuthStore:
         cost = check_amount(cost, name="cost")
         limits = self.limits.get(capability, Limits())
         specs = limits.rate_specs(meter)
-        state = self.system_state()
-        if state["state"] == STATE_FROZEN:
-            return {"allowed": False, "reason": "frozen", "meter": meter, "window": ""}
 
         with transaction(self.db) as conn:
+            # Authoritative, under the write lock, as in reserve(). The state
+            # used to be read before BEGIN IMMEDIATE, so a freeze committed in
+            # between still let this consumption through. Only FROZEN denies,
+            # as before; a missing state row fails closed.
+            if self._frozen_under_lock(conn):
+                return {"allowed": False, "reason": "frozen", "meter": meter, "window": ""}
             for window, cap in specs:
                 used = self._settled(conn, capability, meter, window)
                 if used + cost > cap:
