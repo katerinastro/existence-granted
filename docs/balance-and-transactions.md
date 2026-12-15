@@ -191,8 +191,10 @@ exists.
 - **Status.** `BalanceLogDelivery.status()` reports
   pending, delivered and rejected counts, the oldest
   pending event (id, type, attempts, last error) and the
-  rejected events. It returns no payloads, amounts or
-  actors. It is an in-process call for owner/operator
+  rejected events. It returns no payloads, amounts,
+  actors, accounts or references, for delivered,
+  rejected and pending events alike (covered by a
+  regression test). It is an in-process call for owner/operator
   tooling; no RPC verb exposes it yet.
 
 Delivery is off unless configured explicitly:
@@ -206,11 +208,25 @@ Without both, `BalanceLogDelivery` refuses to start, and
 events stay `pending` in the Balance database. In
 production it also refuses if the Balance uid is shared
 with any other role, or the process does not run as that
-uid. Optional tuning keys in `balance:` mirror the Auth
-ones: `outbox_batch_size`, `outbox_poll_seconds`,
-`outbox_retry_base_seconds`, `outbox_retry_max_seconds`,
-`outbox_flush_timeout_seconds`,
-`outbox_send_timeout_seconds` (default 15).
+uid. This is the same rule the Trusted Log applies to
+every writer at startup, so the two cannot disagree.
+
+Optional tuning keys in `balance:` have the same names
+and defaults as the Auth ones: `outbox_batch_size` (50),
+`outbox_poll_seconds` (1), `outbox_retry_base_seconds`
+(1), `outbox_retry_max_seconds` (300),
+`outbox_flush_timeout_seconds` (2), plus
+`outbox_send_timeout_seconds` (15). Unlike Auth, they
+are checked strictly. The batch size must be an integer
+from 1 to 10,000. Durations must be numbers above 0 and
+at most 86,400 seconds. The retry maximum must not be
+below the retry base. Any other `outbox_*` key counts as
+a typo. A wrong value refuses delivery with a config
+error instead of being converted or clamped. Auth's own
+parsing is unchanged.
+
+The shipped `control_plane.yaml` names no Balance user
+and does not enable delivery.
 
 See [Trusted Log](trusted-log.md) for the Balance
 producer role and who may read monetary records.

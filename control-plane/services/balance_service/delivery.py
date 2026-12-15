@@ -27,7 +27,11 @@ config):
 
 `check_delivery_config` refuses to build the delivery otherwise, and in
 production also refuses if the Balance uid is shared with any other role or
-this process is not running as that uid. In development every role is the
+this process is not running as that uid. The production uid rule is the same
+one the Trusted Log applies at startup to every writer
+(log_service.check_writer_uid_separation), so the two cannot disagree about
+whether a Balance identity is separate. Malformed optional tuning keys
+(`delivery_settings`) also refuse delivery. In development every role is the
 same uid; that mode shows the plumbing, not producer isolation.
 
 No RPC verb is added. `BalanceLogDelivery.status()` is an in-process report
@@ -66,6 +70,65 @@ REJECT_UNREADABLE = "unreadable_event"
 
 DELIVERY_SECTION = "balance"
 DELIVERY_FLAG = "trusted_log_delivery"
+
+#: Optional relay tuning keys in the `balance:` section, with their defaults.
+#: Same names and defaults as the Auth relay (auth_service/service.py), plus
+#: the per-send timeout. Unlike Auth, values are validated strictly: a wrong
+#: type or out-of-range value refuses delivery (ConfigError) instead of being
+#: coerced or silently clamped.
+TUNING_DEFAULTS: dict[str, int | float] = {
+    "outbox_batch_size": 50,
+    "outbox_poll_seconds": 1.0,
+    "outbox_retry_base_seconds": 1.0,
+    "outbox_retry_max_seconds": 300.0,
+    "outbox_flush_timeout_seconds": 2.0,
+    "outbox_send_timeout_seconds": 15.0,
+}
+#: Largest accepted batch size and duration (seconds).
+MAX_BATCH_SIZE = 10_000
+MAX_SECONDS = 86_400.0
+#: Prefix of the delivery keys. Any other key with this prefix is a typo and
+#: is refused, so a misspelt setting is never silently ignored.
+TUNING_PREFIX = "outbox_"
+
+
+def delivery_settings(config: Config) -> dict[str, int | float]:
+    """Validated relay tuning from the `balance:` section, or ConfigError.
+
+    Does not check enablement or identity; see check_delivery_config.
+    """
+    section = config.section(DELIVERY_SECTION)
+    unknown = sorted(
+        str(k) for k in section
+        if str(k).startswith(TUNING_PREFIX) and k not in TUNING_DEFAULTS
+    )
+    if unknown:
+        raise ConfigError(
+            f"unknown Balance delivery setting(s): "
+            f"{', '.join(f'{DELIVERY_SECTION}.{k}' for k in unknown)}"
+        )
+
+    settings: dict[str, int | float] = {}
+    for key, default in TUNING_DEFAULTS.items():
+        value = section.get(key, default)
+        name = f"{DELIVERY_SECTION}.{key}"
+        if key == "outbox_batch_size":
+            if type(value) is not int or not 1 <= value <= MAX_BATCH_SIZE:
+                raise ConfigError(f"{name} must be an integer from 1 to {MAX_BATCH_SIZE}")
+            settings[key] = value
+            continue
+        # bool is an int subclass; refuse it explicitly. NaN fails the range
+        # check (every comparison with NaN is false), and so does infinity.
+        if type(value) not in (int, float) or not 0 < value <= MAX_SECONDS:
+            raise ConfigError(f"{name} must be a number of seconds above 0 and at most {MAX_SECONDS:g}")
+        settings[key] = float(value)
+
+    if settings["outbox_retry_max_seconds"] < settings["outbox_retry_base_seconds"]:
+        raise ConfigError(
+            f"{DELIVERY_SECTION}.outbox_retry_max_seconds must not be below "
+            f"{DELIVERY_SECTION}.outbox_retry_base_seconds"
+        )
+    return settings
 
 
 def check_delivery_config(config: Config, *, process_uid: int | None = None) -> int:
@@ -110,6 +173,7 @@ def check_delivery_config(config: Config, *, process_uid: int | None = None) -> 
             "log cannot tell them apart; producer isolation is NOT enforced.",
             uid, ", ".join(others),
         )
+    delivery_settings(config)  # malformed tuning also refuses delivery
     return uid
 
 
@@ -151,7 +215,8 @@ class BalanceLogDelivery:
         process_uid: int | None = None,
     ) -> None:
         self.producer_uid = check_delivery_config(config, process_uid=process_uid)
-        section = config.section(DELIVERY_SECTION)
+        settings = delivery_settings(config)
+        self.settings = settings
         self.store = store
         self.log_client = log_client or LogClient(
             config.paths.log_socket, producer=BALANCE_PRODUCER_LABEL
@@ -159,12 +224,12 @@ class BalanceLogDelivery:
         self.relay = OutboxRelay(
             store.db,
             self.log_client,
-            batch_size=int(section.get("outbox_batch_size", 50)),
-            poll_interval=float(section.get("outbox_poll_seconds", 1.0)),
-            base_backoff=float(section.get("outbox_retry_base_seconds", 1.0)),
-            max_backoff=float(section.get("outbox_retry_max_seconds", 300.0)),
-            flush_timeout=float(section.get("outbox_flush_timeout_seconds", 2.0)),
-            send_timeout=float(section.get("outbox_send_timeout_seconds", 15.0)),
+            batch_size=settings["outbox_batch_size"],
+            poll_interval=settings["outbox_poll_seconds"],
+            base_backoff=settings["outbox_retry_base_seconds"],
+            max_backoff=settings["outbox_retry_max_seconds"],
+            flush_timeout=settings["outbox_flush_timeout_seconds"],
+            send_timeout=settings["outbox_send_timeout_seconds"],
             prepare=prepare_check,
             logger=log,
             label="balance",

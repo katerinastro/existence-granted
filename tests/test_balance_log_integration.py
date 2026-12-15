@@ -24,6 +24,7 @@ import dataclasses
 import json
 import os
 import sqlite3
+from pathlib import Path
 
 import pytest
 import yaml
@@ -38,8 +39,10 @@ from services.balance_service.amounts import SQLITE_INT_MAX
 from services.balance_service.delivery import (
     DELIVERABLE_EVENT_TYPES,
     REJECT_REDACTION,
+    TUNING_DEFAULTS,
     BalanceLogDelivery,
     check_delivery_config,
+    delivery_settings,
 )
 from services.balance_service.store import (
     CAP_CORRECT,
@@ -52,7 +55,9 @@ from services.balance_service.store import (
 from services.log_service import service as log_module
 from services.log_service.service import LogService
 
-pytestmark = pytest.mark.asyncio
+# No module-level `pytest.mark.asyncio`: this suite mixes sync and async tests,
+# and pytest-asyncio warns about the mark on every sync test. With
+# `asyncio_mode = auto` (pytest.ini) async tests run without it.
 
 ASSET = "SYNTH"
 UNIT = 10**9
@@ -948,5 +953,222 @@ def test_development_mode_is_not_proof_of_isolation(config):
     log = LogService(config)
     try:
         assert not log._is_balance_producer(ctx(config, Role.BALANCE))
+    finally:
+        log.db.close()
+
+
+# --------------------------------------------------------------------------
+# Configuration alignment across Balance, the Trusted Log and Auth
+# --------------------------------------------------------------------------
+
+SHIPPED_CONFIG = (
+    Path(__file__).resolve().parent.parent / "control-plane" / "policy" / "control_plane.yaml"
+)
+
+
+def test_shipped_config_leaves_balance_delivery_off():
+    """Policy: delivery is opt-in. The shipped config names no Balance user
+    and does not enable delivery."""
+    raw = yaml.safe_load(SHIPPED_CONFIG.read_text()) or {}
+    assert "balance" not in (raw.get("service_users") or {})
+    assert not (raw.get("balance") or {}).get("trusted_log_delivery", False)
+
+
+def test_default_tuning_matches_the_auth_relay(config, store):
+    """Same keys and defaults as Auth; Auth's own relay is unchanged (no
+    per-send timeout)."""
+    auth = AuthService(config)
+    try:
+        delivery = BalanceLogDelivery(store, with_delivery(config))
+        assert delivery.settings == TUNING_DEFAULTS
+        for attr in ("batch_size", "poll_interval", "base_backoff", "max_backoff", "flush_timeout"):
+            assert getattr(delivery.relay, attr) == getattr(auth.relay, attr), attr
+        assert delivery.relay.send_timeout == 15.0
+        assert auth.relay.send_timeout is None
+        assert auth.relay.prepare is None
+        assert delivery.relay.log_client.producer == "balance_service"
+        assert auth.log.producer == "auth_service"
+    finally:
+        auth.store.db.close()
+
+
+def test_valid_tuning_is_applied_exactly(config, store):
+    tuning = {
+        "outbox_batch_size": 7,
+        "outbox_poll_seconds": 3,
+        "outbox_retry_base_seconds": 0.5,
+        "outbox_retry_max_seconds": 0.5,
+        "outbox_flush_timeout_seconds": 4.25,
+        "outbox_send_timeout_seconds": 9,
+    }
+    delivery = BalanceLogDelivery(store, with_delivery(config, **tuning))
+    relay = delivery.relay
+    assert (relay.batch_size, relay.poll_interval, relay.base_backoff, relay.max_backoff,
+            relay.flush_timeout, relay.send_timeout) == (7, 3.0, 0.5, 0.5, 4.25, 9.0)
+    assert all(type(v) is float for k, v in delivery.settings.items() if k != "outbox_batch_size")
+
+
+BAD_SECONDS = [True, False, 0, 0.0, -1, float("nan"), float("inf"), "1", None, [], 86_401]
+
+
+@pytest.mark.parametrize(
+    "tuning",
+    [
+        *({"outbox_batch_size": v} for v in (True, 0, -1, 1.5, "50", None, 10_001)),
+        *({key: v} for key in TUNING_DEFAULTS if key != "outbox_batch_size" for v in BAD_SECONDS),
+        {"outbox_retry_base_seconds": 10, "outbox_retry_max_seconds": 5},
+        {"outbox_batchsize": 5},
+        {"outbox_send_timeout": 5},
+    ],
+    ids=repr,
+)
+def test_malformed_tuning_refuses_delivery(config, store, tuning):
+    cfg = with_delivery(config, **tuning)
+    with pytest.raises(ConfigError):
+        delivery_settings(cfg)
+    with pytest.raises(ConfigError):
+        check_delivery_config(cfg)
+    with pytest.raises(ConfigError):
+        BalanceLogDelivery(store, cfg)
+    # Refused before anything was sent or changed.
+    assert store.db.execute("SELECT COUNT(*) FROM audit_outbox").fetchone()[0] == 0
+
+
+def test_balance_tuning_does_not_touch_auth(config):
+    """Strict Balance validation leaves Auth's parsing exactly as it was."""
+    raw = {**config.raw, "balance": {"trusted_log_delivery": True, "outbox_batch_size": 0}}
+    auth = AuthService(dataclasses.replace(config, raw=raw))
+    try:
+        assert auth.relay.batch_size == 50
+    finally:
+        auth.store.db.close()
+
+
+@pytest.mark.parametrize("other", [r for r in Role if r is not Role.BALANCE])
+def test_balance_and_log_agree_on_identity_separation(config, other):
+    """In production the Balance process and the Trusted Log apply the same
+    rule: the Balance uid belongs to no other role."""
+    uids = distinct_uids()
+    prod = with_delivery(dataclasses.replace(config, mode=Mode.PRODUCTION, service_uids=uids))
+
+    assert check_delivery_config(prod, process_uid=uids[Role.BALANCE]) == uids[Role.BALANCE]
+    log = LogService(prod)
+    log.db.close()
+
+    shared = dict(uids)
+    shared[Role.BALANCE] = uids[other]
+    bad = dataclasses.replace(prod, service_uids=shared)
+    with pytest.raises(ConfigError):
+        check_delivery_config(bad, process_uid=shared[Role.BALANCE])
+    with pytest.raises(ConfigError):
+        log_module.check_writer_uid_separation(bad)
+
+
+def test_unconfigured_balance_identity_is_refused_by_both(config):
+    uids = distinct_uids()
+    del uids[Role.BALANCE]
+    prod = with_delivery(dataclasses.replace(config, mode=Mode.PRODUCTION, service_uids=uids))
+    with pytest.raises(ConfigError):
+        check_delivery_config(prod, process_uid=29_000)
+    log = LogService(prod)  # the log starts, with no Balance writer at all
+    try:
+        assert Role.BALANCE not in log_module._append_roles(prod)
+    finally:
+        log.db.close()
+
+
+# --------------------------------------------------------------------------
+# Confidentiality and identity separation (documented policy)
+# --------------------------------------------------------------------------
+
+
+def test_financial_readers_are_exactly_owner_and_operator(separated_config):
+    assert log_module.FINANCIAL_READER_ROLES == (Role.DASH, Role.LOG)
+    assert Role.BALANCE not in log_module.WRITER_ROLES
+    log = LogService(separated_config)
+    try:
+        for role in Role:
+            assert log._may_read_financial(ctx(separated_config, role)) is (
+                role in (Role.DASH, Role.LOG)
+            ), role
+        policy = log.build_server().policy
+        balance_uid = separated_config.uid(Role.BALANCE)
+        assert policy.verb_uids["query"] == (
+            separated_config.uids(*log_module.WRITER_ROLES) | {separated_config.uid(Role.LOG)}
+        )
+        for verb, allowed in policy.verb_uids.items():
+            assert (balance_uid in allowed) is (verb == "append"), verb
+    finally:
+        log.db.close()
+
+
+FORBIDDEN_STATUS_KEYS = {
+    "payload", "actor", "amount", "initiator", "payer_account_id", "payee_account_id",
+    "refs", "log_entry_hash",
+}
+
+
+def _all_keys(value):
+    if isinstance(value, dict):
+        for k, v in value.items():
+            yield k
+            yield from _all_keys(v)
+    elif isinstance(value, list):
+        for v in value:
+            yield from _all_keys(v)
+
+
+async def test_delivery_status_exposes_no_financial_content(separated):
+    """status() reports counts and identifiers only, for delivered, rejected
+    and pending rows alike."""
+    log, store, delivery = separated
+    store.define_asset(ADMIN, ASSET)
+    store.open_account(ADMIN, "wallet-alice", asset_code=ASSET, owner_ref="agent-alice")
+    store.open_account(ADMIN, "wallet-bob", asset_code=ASSET, owner_ref="agent-bob")
+    store.issue(FUNDER, "fund-1", asset_code=ASSET, amount=987_654_321, to_account_id="wallet-alice",
+                funding_ref="funding-1")
+    store.transfer(ALICE, "pay-1", from_account_id="wallet-alice", to_account_id="wallet-bob",
+                   amount=3, refs={"invoice": "ghp_" + "A" * 20})
+    await delivery.deliver_pending()
+    store.transfer(ALICE, "pay-2", from_account_id="wallet-alice", to_account_id="wallet-bob",
+                   amount=123_123_123)
+    delivery.relay.log_client = AlwaysFails(RpcError("unavailable", "synthetic"))
+    end_backoff(store)
+    assert (await delivery.deliver_pending())["failed"] == 1
+
+    status = delivery.status()
+    assert (status["pending"], status["delivered"], status["rejected"]) == (1, 4, 1)
+    assert not FORBIDDEN_STATUS_KEYS & set(_all_keys(status))
+    text = json.dumps(status)
+    for secret in ("ghp_", "wallet-alice", "wallet-bob", "agent-alice", "synthetic-owner",
+                   "987654321", "123123123", "inv"):
+        assert secret not in text, secret
+    assert status["rejected_events"][0]["last_error"] == REJECT_REDACTION
+    assert status["oldest_pending"]["last_error"].startswith("unavailable")
+
+
+async def test_event_ids_are_scoped_to_the_verified_producer(separated_config):
+    """Identity separation: the same event id from Auth and from Balance are
+    two independent records; neither producer can collide with or obtain the
+    other's receipt, whatever label it sends."""
+    log = LogService(separated_config)
+    try:
+        event_id = "evt_shared_" + "2" * 24
+        auth = await log.append(ctx(separated_config, Role.AUTH), {
+            "producer": "balance_service", "event_type": "account.created",
+            "actor": "synthetic-owner", "payload": {"account_id": "acct-1"},
+            "event_id": event_id, "occurred_at": VALID_TS, "event_version": 1,
+        })
+        balance = await log.append(
+            ctx(separated_config, Role.BALANCE),
+            monetary_args(producer="auth_service", event_id=event_id),
+        )
+        assert auth["duplicate"] is False and balance["duplicate"] is False
+        assert auth["seq"] != balance["seq"]
+        producers = [r[0] for r in log.db.execute(
+            "SELECT producer FROM event_receipts WHERE event_id = ? ORDER BY seq", (event_id,)
+        )]
+        assert producers == ["auth", "balance"]
+        assert (await log.verify(ctx(separated_config, Role.DASH), {"from_seq": 1}))["ok"] is True
     finally:
         log.db.close()
