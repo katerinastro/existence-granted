@@ -28,7 +28,12 @@ from typing import Any
 
 from common.dbutil import connect, transaction, utc_now
 from .accounts import SCHEMA_STATEMENTS, validate_credential_binding
-from .outbox import OUTBOX_SCHEMA_STATEMENTS, AuditHook
+from .outbox import (
+    AUDIT_GAP_SCHEMA_STATEMENTS,
+    OUTBOX_SCHEMA_STATEMENTS,
+    AuditHook,
+    restrictive_audit,
+)
 from contextlib import nullcontext
 
 log = logging.getLogger(__name__)
@@ -250,7 +255,7 @@ class AuthStore:
         with transaction(self.db) as conn:
             version = conn.execute("PRAGMA user_version").fetchone()[0]
 
-            if version not in (0, 1, 2, 3, 4, 5, 6):
+            if version not in (0, 1, 2, 3, 4, 5, 6, 7):
                 raise RuntimeError(
                     f"Unsupported auth database schema version: {version}"
                 )
@@ -326,6 +331,14 @@ class AuthStore:
                     conn.execute(statement)
                 conn.execute("PRAGMA user_version = 6")
 
+            if version < 7:
+                # Evidence of restrictive changes committed without their
+                # audit event. Bumping the version makes older code, which
+                # knows nothing of gaps, refuse to open this database.
+                for statement in AUDIT_GAP_SCHEMA_STATEMENTS:
+                    conn.execute(statement)
+                conn.execute("PRAGMA user_version = 7")
+
         with transaction(self.db) as conn:
             columns = {
                 row["name"]
@@ -341,6 +354,10 @@ class AuthStore:
         self.token_ttl = int(auth_cfg.get("token_ttl_seconds", 3600))
         self.refresh_ttl_days = int(auth_cfg.get("refresh_ttl_days", 30))
         self.throttle_seconds = int(auth_cfg.get("throttle_duration_seconds", 900))
+        #: Restrictive changes since start whose audit event AND gap record
+        #: both failed to write. Counted when the fallback runs; in memory
+        #: only, so it is lost on restart. See restrictive_audit.
+        self.unrecorded_audit_gaps = 0
         self._ensure_state()
 
     # -- system state ----------------------------------------------------
@@ -391,9 +408,27 @@ class AuthStore:
 
     # Every mutating method below takes an optional `audit` hook. When given,
     # it is called inside the method's own transaction, on the same
-    # connection, after the change and before COMMIT: the audit event and the
-    # change commit together or not at all. The result passed to the hook
-    # never contains an issued secret.
+    # connection, after the change and before COMMIT. The result passed to
+    # the hook never contains an issued secret.
+    #
+    # Changes that grant authority call the hook directly: the audit event
+    # and the change commit together or not at all.
+    #
+    # Changes that only REMOVE or LIMIT authority (freeze, throttle, every
+    # revocation, trust withdrawal) call `_restrictive_audit` instead. If the
+    # audit event alone cannot be written, the restriction still commits and
+    # an explicit `audit_gaps` row is written in the same transaction. The
+    # classification lives here, per method, not with the caller, so a caller
+    # cannot opt a granting change into the fallback.
+
+    def _restrictive_audit(
+        self, conn: sqlite3.Connection, audit: AuditHook | None,
+        result: dict[str, Any], *, action: str,
+    ) -> dict[str, Any] | None:
+        gap = restrictive_audit(conn, audit, result, action=action)
+        if gap is not None and not gap["recorded"]:
+            self.unrecorded_audit_gaps += 1
+        return gap
 
     def freeze(
         self, reason: str, *, actor: str, audit: AuditHook | None = None
@@ -416,8 +451,7 @@ class AuthStore:
             ).rowcount
             result = {"state": STATE_FROZEN, "tokens_revoked": revoked,
                       "refresh_revoked": revoked_refresh, "reason": reason}
-            if audit is not None:
-                audit(conn, dict(result))
+            self._restrictive_audit(conn, audit, dict(result), action="freeze")
         log.critical("FROZEN by %s: %s (%d tokens, %d refresh creds revoked)",
                      actor, reason, revoked, revoked_refresh)
         return result
@@ -444,22 +478,24 @@ class AuthStore:
         experiment would hand the agent -- or one injected web page -- a
         denial-of-service switch it has no business holding.
         """
-        current = self.system_state()
-        if current["state"] == STATE_FROZEN:
-            # No change is made. The attempted throttle is still recorded, as
-            # it was before the outbox, so the audit trail shows it.
-            if audit is not None:
-                with transaction(self.db) as conn:
-                    audit(conn, dict(current))
-            return current
         duration = seconds or self.throttle_seconds
         until = (datetime.now(timezone.utc) + timedelta(seconds=duration)).isoformat()
         result = {"state": STATE_THROTTLED, "until": until, "reason": reason}
         with transaction(self.db) as conn:
+            # Read under the write lock, so a freeze committed by anyone else
+            # cannot be overwritten by this throttle.
+            row = conn.execute(
+                "SELECT value, reason FROM system_state WHERE key='state'"
+            ).fetchone()
+            if row is not None and row["value"] == STATE_FROZEN:
+                # No change is made. The attempted throttle is still recorded,
+                # as it was before the outbox, so the audit trail shows it.
+                current = {"state": STATE_FROZEN, "reason": row["reason"], "until": None}
+                self._restrictive_audit(conn, audit, dict(current), action="throttle")
+                return current
             self._set_state("state", STATE_THROTTLED, reason, conn)
             self._set_state("throttle_until", until, reason, conn)
-            if audit is not None:
-                audit(conn, dict(result))
+            self._restrictive_audit(conn, audit, dict(result), action="throttle")
         log.warning("THROTTLED until %s: %s", until, reason)
         return result
 
@@ -568,8 +604,10 @@ class AuthStore:
                 "UPDATE tokens SET revoked_at=?, revoked_reason=? WHERE revoked_at IS NULL",
                 (utc_now(), reason),
             ).rowcount
-            if audit is not None:
-                audit(conn, {"count": count, "reason": reason})
+            self._restrictive_audit(
+                conn, audit, {"count": count, "reason": reason},
+                action="revoke_all_tokens",
+            )
             return count
 
     def revoke_refresh_credential(
@@ -582,8 +620,10 @@ class AuthStore:
                 (utc_now(), cred_id),
             )
             revoked = result.rowcount == 1
-            if audit is not None:
-                audit(conn, {"cred_id": cred_id, "revoked": revoked})
+            self._restrictive_audit(
+                conn, audit, {"cred_id": cred_id, "revoked": revoked},
+                action="revoke_refresh_credential",
+            )
             return revoked
 
     def revoke_execution_credentials(
@@ -613,8 +653,9 @@ class AuthStore:
                     (now, reason, execution_id),
                 ).rowcount
 
-            if audit is not None:
-                audit(conn, dict(result))
+            self._restrictive_audit(
+                conn, audit, dict(result), action="revoke_execution_credentials",
+            )
 
             return result
 
@@ -935,8 +976,11 @@ class AuthStore:
                 "AND revocable=1 AND revoked_at IS NULL",
                 (utc_now(), grant_id, actor_account_id),
             ).rowcount == 1
-            if revoked and audit is not None:
-                audit(conn, {"grant_id": grant_id, "ok": True})
+            if revoked:
+                self._restrictive_audit(
+                    conn, audit, {"grant_id": grant_id, "ok": True},
+                    action="revoke_delegation",
+                )
             return revoked
 
     def active_grants(self, capability: str | None = None, *, account_id: str | None = None) -> list[dict[str, Any]]:
@@ -1158,8 +1202,10 @@ class AuthStore:
                 "UPDATE grants SET revoked_at=? WHERE grant_id=? AND revoked_at IS NULL",
                 (utc_now(), grant_id),
             ).rowcount > 0
-            if audit is not None:
-                audit(conn, {"grant_id": grant_id, "reason": reason, "ok": ok})
+            self._restrictive_audit(
+                conn, audit, {"grant_id": grant_id, "reason": reason, "ok": ok},
+                action="revoke_grant",
+            )
             return ok
 
     # -- trusted commits ---------------------------------------------------
@@ -1198,8 +1244,10 @@ class AuthStore:
                 "note=COALESCE(note,'')||' | revoked: '||? WHERE sha=? AND revoked_at IS NULL",
                 (utc_now(), reason, sha),
             ).rowcount > 0
-            if audit is not None:
-                audit(conn, {"sha": sha, "reason": reason, "ok": ok})
+            self._restrictive_audit(
+                conn, audit, {"sha": sha, "reason": reason, "ok": ok},
+                action="revoke_commit_trust",
+            )
             return ok
 
     def trusted_commits(self, *, before: str | None = None, limit: int = 50) -> list[dict[str, Any]]:

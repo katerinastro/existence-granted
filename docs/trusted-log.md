@@ -258,6 +258,17 @@ review):
   arrive later. Delivery is at least once; the log
   records each event once. This is not exactly-once
   delivery.
+- If Account & Authority cannot save an audit event in
+  its own database (not a log outage), a change that
+  takes authority away still takes effect without its
+  event. It leaves an explicit gap record in the auth
+  database, not in this log. See "When the audit event
+  cannot be written" in
+  [Account & Authority](account-and-authority.md).
+- Account & Authority marks an event delivered only when
+  the receipt names the same `event_id` and has a valid
+  `seq`, `entry_hash` and `ts`. This checks the receipt's
+  form and id, not that the entry exists in the chain.
 - Other services still send events directly. If the log
   is unavailable, their events are lost, and so are
   Account & Authority denial events (rejected tokens,

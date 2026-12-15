@@ -29,6 +29,25 @@ events the auth service still sends directly (denials, rejected tokens).
 Nothing here deletes rows. Triggers make the event content immutable,
 `delivered` and `rejected` terminal, and refuse deletion of rows that are not
 delivered.
+
+Three different failures, handled differently:
+
+* Trusted Log outage. The outbox works; events are committed with their
+  changes and stay `pending` until the log is back. Nothing is lost and no
+  change is refused.
+* Isolated enqueue failure. The authority database still commits, but the
+  audit event itself cannot be written (a bad payload, a constraint or trigger
+  on `audit_outbox`, ...). Changes that GIVE authority (grants, delegation,
+  tokens, credentials, unfreeze, trust marks, accounts) still roll back: no
+  new authority without its record. Changes that TAKE authority away (freeze,
+  automatic freeze and throttle, revocations, trust withdrawal) go through
+  `restrictive_audit`: the failed audit write is undone to a savepoint, an
+  `audit_gaps` row is written in its place, and the restriction commits. The
+  gap is explicit and permanent; it is never reported as a delivered event.
+* Whole authority database failure. The change itself, or its COMMIT, fails.
+  The error is raised and nothing is reported as done. An independent
+  emergency mechanism for this case is NOT provided here (deferred to a
+  separate pre-deployment safety gate).
 """
 
 from __future__ import annotations
@@ -75,6 +94,18 @@ PERMANENT_ERRORS = frozenset({
 })
 
 MAX_ERROR_TEXT = 500
+
+#: What a valid receipt's entry_hash looks like (hex SHA-256, as the log
+#: computes it in common/hashchain.py).
+ENTRY_HASH_RE = re.compile(r"^[0-9a-f]{64}$")
+MAX_RECEIPT_TS_LEN = 64
+
+#: Relay error codes for receipts that do not confirm the pending event.
+RECEIPT_MALFORMED = "malformed_receipt"
+RECEIPT_MISMATCH = "receipt_mismatch"
+
+_EVENT_SAVEPOINT = "audit_event"
+_GAP_SAVEPOINT = "audit_gap"
 
 OUTBOX_SCHEMA_STATEMENTS = (
     """
@@ -126,6 +157,37 @@ OUTBOX_SCHEMA_STATEMENTS = (
     """,
 )
 
+#: Evidence that a restrictive change committed WITHOUT its audit event.
+#: Written in the change's own transaction, so a gap row exists exactly when
+#: the restriction committed. Rows are never updated or deleted.
+AUDIT_GAP_SCHEMA_STATEMENTS = (
+    """
+    CREATE TABLE IF NOT EXISTS audit_gaps (
+        gap_id      INTEGER PRIMARY KEY AUTOINCREMENT,
+        action      TEXT NOT NULL,
+        event_type  TEXT NOT NULL,
+        actor       TEXT NOT NULL,
+        occurred_at TEXT NOT NULL,
+        error       TEXT NOT NULL,
+        summary     TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS audit_gaps_immutable
+    BEFORE UPDATE ON audit_gaps
+    BEGIN
+        SELECT RAISE(ABORT, 'audit_gaps rows are immutable');
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS audit_gaps_no_delete
+    BEFORE DELETE ON audit_gaps
+    BEGIN
+        SELECT RAISE(ABORT, 'audit_gaps rows cannot be deleted');
+    END
+    """,
+)
+
 
 class OutboxError(RuntimeError):
     """An audit event could not be written. Raised inside the mutation's
@@ -168,6 +230,14 @@ def enqueue(
     if ENVELOPE_KEY in payload:
         raise OutboxError(f"audit payload may not use the reserved key {ENVELOPE_KEY!r}")
 
+    try:
+        body = _canonical(default_redactor.scrub(payload))
+        actor_text = default_redactor.scrub_text(str(actor or "SYSTEM"))
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise OutboxError(
+            f"audit payload could not be redacted or serialised: {type(exc).__name__}"
+        ) from exc
+
     event_id = new_event_id()
     now = utc_now()
     conn.execute(
@@ -178,8 +248,8 @@ def enqueue(
             event_id,
             EVENT_SCHEMA_VERSION,
             event_type,
-            default_redactor.scrub_text(str(actor or "SYSTEM")),
-            _canonical(default_redactor.scrub(payload)),
+            actor_text,
+            body,
             now,
             STATUS_PENDING,
             now,
@@ -188,23 +258,58 @@ def enqueue(
     return event_id
 
 
+class BoundAuditHook:
+    """An AuditHook bound to an event type and actor.
+
+    The payload is built from the mutation's result inside the transaction. A
+    payload builder that returns None means "this outcome is not an audit
+    event" (e.g. a non-inference settlement). A builder that raises is
+    reported as an OutboxError, i.e. as a failure to write the audit event.
+
+    `gap` is set by `restrictive_audit` when the event could not be written
+    and a restrictive change was committed without it. The service reads it
+    after the store call to report the degraded outcome. One instance per
+    request.
+    """
+
+    __slots__ = ("event_type", "actor", "_payload", "gap")
+
+    def __init__(
+        self,
+        event_type: str,
+        *,
+        actor: str,
+        payload: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
+    ) -> None:
+        self.event_type = event_type
+        self.actor = actor
+        self._payload = payload
+        self.gap: dict[str, Any] | None = None
+
+    def __call__(self, conn: sqlite3.Connection, result: dict[str, Any]) -> None:
+        if self._payload is None:
+            body = dict(result)
+        else:
+            try:
+                body = self._payload(result)
+            except Exception as exc:
+                raise OutboxError(
+                    f"audit payload for {self.event_type} could not be built: "
+                    f"{type(exc).__name__}"
+                ) from exc
+        if body is None:
+            return
+        enqueue(conn, self.event_type, actor=self.actor, payload=body)
+
+
 def audit_hook(
     event_type: str,
     *,
     actor: str,
     payload: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
-) -> AuditHook:
-    """Bind an event type and actor; the payload is built from the mutation's
-    result inside the transaction. A payload builder that returns None means
-    "this outcome is not an audit event" (e.g. a non-inference settlement)."""
-
-    def hook(conn: sqlite3.Connection, result: dict[str, Any]) -> None:
-        body = dict(result) if payload is None else payload(result)
-        if body is None:
-            return
-        enqueue(conn, event_type, actor=actor, payload=body)
-
-    return hook
+) -> BoundAuditHook:
+    """Bind an event type and actor; see BoundAuditHook."""
+    return BoundAuditHook(event_type, actor=actor, payload=payload)
 
 
 def _short_error(exc: BaseException) -> str:
@@ -213,6 +318,127 @@ def _short_error(exc: BaseException) -> str:
     else:
         text = f"{type(exc).__name__}: {exc}"
     return default_redactor.scrub_text(text)[:MAX_ERROR_TEXT]
+
+
+def _undo_to(conn: sqlite3.Connection, savepoint: str) -> None:
+    """Undo everything since `savepoint` and drop it. Raises if that is not
+    possible, so the caller can abandon the whole transaction instead."""
+    conn.execute(f"ROLLBACK TO {savepoint}")
+    conn.execute(f"RELEASE {savepoint}")
+
+
+def _gap_summary(result: Any) -> str:
+    """Redacted copy of what the store says changed (ids and counts; issued
+    secrets are never in it). Best effort: evidence of the gap must not be
+    lost because the summary cannot be serialised."""
+    try:
+        return _canonical(default_redactor.scrub(result))
+    except (TypeError, ValueError, RecursionError):
+        return _canonical({"_summary_unavailable": True})
+
+
+def restrictive_audit(
+    conn: sqlite3.Connection,
+    audit: AuditHook | None,
+    result: dict[str, Any],
+    *,
+    action: str,
+) -> dict[str, Any] | None:
+    """Write the audit event of a RESTRICTIVE change, falling back to an
+    explicit gap record if the event alone cannot be written.
+
+    Must be called inside the change's open transaction, after the change.
+    Only for changes that remove or limit authority: the fallback lets the
+    change commit without its event, which would be wrong for anything that
+    grants authority.
+
+    Returns None when the event was enqueued normally. Otherwise returns a
+    gap description (`recorded` says whether the `audit_gaps` row could be
+    written) and the caller proceeds to COMMIT. Whether the restriction is in
+    force is decided by that COMMIT alone: if it fails, the caller's
+    transaction raises and nothing is reported as done.
+
+    Narrow on purpose:
+
+    * Only OutboxError and sqlite3.Error from the audit step are handled.
+      Anything else propagates and rolls the whole change back.
+    * If SQLite has already abandoned the transaction (disk full, I/O error),
+      the change is gone too; the original error is raised.
+    * If the savepoint cannot be rolled back, the original error is raised
+      and the whole change rolls back. Partial audit writes never commit.
+    """
+    if audit is None:
+        return None
+    if not conn.in_transaction:
+        raise OutboxError(
+            "restrictive audit must run inside the change's transaction"
+        )
+
+    conn.execute(f"SAVEPOINT {_EVENT_SAVEPOINT}")
+    try:
+        audit(conn, result)
+    except (OutboxError, sqlite3.Error) as exc:
+        if not conn.in_transaction:
+            # SQLite rolled back the whole transaction: the restriction is
+            # not applied. Report the failure as it is.
+            raise
+        try:
+            _undo_to(conn, _EVENT_SAVEPOINT)
+        except sqlite3.Error:
+            raise exc
+        event_error = exc
+    else:
+        conn.execute(f"RELEASE {_EVENT_SAVEPOINT}")
+        return None
+
+    event_type = default_redactor.scrub_text(
+        str(getattr(audit, "event_type", None) or "unknown")
+    )[:200]
+    actor = default_redactor.scrub_text(str(getattr(audit, "actor", None) or "unknown"))
+    error = _short_error(event_error)
+    now = utc_now()
+    gap: dict[str, Any] = {
+        "gap_id": None,
+        "action": action,
+        "event_type": event_type,
+        "occurred_at": now,
+        "error": error,
+        "recorded": False,
+    }
+
+    conn.execute(f"SAVEPOINT {_GAP_SAVEPOINT}")
+    try:
+        cursor = conn.execute(
+            "INSERT INTO audit_gaps (action, event_type, actor, occurred_at, "
+            "error, summary) VALUES (?,?,?,?,?,?)",
+            (action, event_type, actor, now, error, _gap_summary(result)),
+        )
+    except sqlite3.Error as gap_exc:
+        if not conn.in_transaction:
+            raise
+        try:
+            _undo_to(conn, _GAP_SAVEPOINT)
+        except sqlite3.Error:
+            raise gap_exc
+        log.critical(
+            "AUDIT GAP NOT RECORDED: restrictive action %s proceeds without "
+            "its audit event and without a gap record. event_type=%s "
+            "event_error=%s gap_error=%s",
+            action, event_type, error, _short_error(gap_exc),
+        )
+    else:
+        conn.execute(f"RELEASE {_GAP_SAVEPOINT}")
+        gap["gap_id"] = cursor.lastrowid
+        gap["recorded"] = True
+        log.critical(
+            "AUDIT GAP: restrictive action %s proceeds without its audit "
+            "event; gap_id=%s recorded in audit_gaps. event_type=%s error=%s",
+            action, gap["gap_id"], event_type, error,
+        )
+
+    if isinstance(audit, BoundAuditHook):
+        audit.gap = dict(gap)
+    return gap
 
 
 def _iso(moment: datetime) -> str:
@@ -227,6 +453,11 @@ class OutboxRelay:
     handlers never send concurrently from this process. The database
     connection is shared with the store; no transaction is held across an
     await.
+
+    The post-commit `flush` never waits behind a pass that is already
+    running, and gives up after `flush_timeout` seconds: a stalled log must
+    not hold request handlers (the change and its event are already
+    committed either way).
     """
 
     def __init__(
@@ -238,6 +469,7 @@ class OutboxRelay:
         poll_interval: float = 1.0,
         base_backoff: float = 1.0,
         max_backoff: float = 300.0,
+        flush_timeout: float = 2.0,
     ) -> None:
         self.db = db
         self.log_client = log_client
@@ -245,6 +477,7 @@ class OutboxRelay:
         self.poll_interval = max(0.05, float(poll_interval))
         self.base_backoff = max(0.0, float(base_backoff))
         self.max_backoff = max(self.base_backoff, float(max_backoff))
+        self.flush_timeout = max(0.01, float(flush_timeout))
         self._lock = asyncio.Lock()
 
     # -- delivery ----------------------------------------------------------
@@ -306,13 +539,34 @@ class OutboxRelay:
         )
 
     @staticmethod
-    def _valid_receipt(receipt: Any) -> bool:
-        return (
-            isinstance(receipt, dict)
-            and type(receipt.get("seq")) is int
-            and isinstance(receipt.get("entry_hash"), str)
-            and bool(receipt["entry_hash"])
-        )
+    def _receipt_problem(receipt: Any, row: sqlite3.Row) -> str | None:
+        """None if `receipt` confirms THIS pending row; otherwise an error
+        code. Only a confirming receipt may mark the row delivered.
+
+        The log returns `event_id` for every event sent with one, new or
+        duplicate. A receipt for any other id (or none) proves nothing about
+        this event.
+        """
+        if not isinstance(receipt, dict):
+            return RECEIPT_MALFORMED
+        seq = receipt.get("seq")
+        if type(seq) is not int or seq < 1:
+            return RECEIPT_MALFORMED
+        digest = receipt.get("entry_hash")
+        if not isinstance(digest, str) or not ENTRY_HASH_RE.fullmatch(digest):
+            return RECEIPT_MALFORMED
+        ts = receipt.get("ts")
+        if not isinstance(ts, str) or not 0 < len(ts) <= MAX_RECEIPT_TS_LEN:
+            return RECEIPT_MALFORMED
+        try:
+            datetime.fromisoformat(ts)
+        except ValueError:
+            return RECEIPT_MALFORMED
+        if "duplicate" in receipt and type(receipt["duplicate"]) is not bool:
+            return RECEIPT_MALFORMED
+        if receipt.get("event_id") != row["event_id"]:
+            return RECEIPT_MISMATCH
+        return None
 
     async def deliver_pending(self, *, limit: int | None = None) -> dict[str, int]:
         """One bounded pass. Returns counts for this pass."""
@@ -351,8 +605,20 @@ class OutboxRelay:
                     counts["failed"] += 1
                     break
 
-                if not self._valid_receipt(receipt):
-                    self._mark_retry(row, "malformed_receipt")
+                problem = self._receipt_problem(receipt, row)
+                if problem is not None:
+                    # Not proof of delivery. The row stays pending, holds the
+                    # line and is retried; the log stores an id once, so a
+                    # retry cannot create a second copy.
+                    if problem == RECEIPT_MISMATCH:
+                        got = receipt.get("event_id") if isinstance(receipt, dict) else None
+                        log.error(
+                            "TRUSTED LOG RECEIPT MISMATCH: sent event_id=%s, "
+                            "receipt names %r; event kept pending",
+                            row["event_id"],
+                            default_redactor.scrub_text(str(got))[:100],
+                        )
+                    self._mark_retry(row, problem)
                     counts["failed"] += 1
                     break
 
@@ -363,9 +629,23 @@ class OutboxRelay:
 
     async def flush(self) -> None:
         """Post-commit nudge from a request handler. Never raises: the
-        mutation is already committed and its event is durable either way."""
+        mutation is already committed and its event is durable either way.
+
+        Returns at once if a pass is already running: that pass picks up
+        newly committed rows before it finishes (it re-reads the head after
+        every await), or the background loop does. Otherwise it waits at most
+        `flush_timeout`. Cancelling a pass mid-send is safe: the row is left
+        pending and is re-sent; the log returns the original receipt.
+        """
+        if self._lock.locked():
+            return
         try:
-            await self.deliver_pending()
+            await asyncio.wait_for(self.deliver_pending(), timeout=self.flush_timeout)
+        except asyncio.TimeoutError:
+            log.warning(
+                "audit outbox flush timed out after %.2fs; events remain pending",
+                self.flush_timeout,
+            )
         except Exception:
             log.exception("audit outbox flush failed; events remain pending")
 
@@ -388,7 +668,13 @@ class OutboxRelay:
     # -- reporting ---------------------------------------------------------
 
     def status(self, *, rejected_limit: int = 100) -> dict[str, Any]:
-        """Counts and the rows needing attention. No payloads are returned."""
+        """Counts and the rows needing attention. No payloads (or gap
+        summaries) are returned.
+
+        `audit_gaps` counts restrictive changes that committed without their
+        audit event. Those changes are not, and will not be, in the Trusted
+        Log through the outbox; `degraded` stays true while any exist.
+        """
         counts = {STATUS_PENDING: 0, STATUS_DELIVERED: 0, STATUS_REJECTED: 0}
         for row in self.db.execute(
             "SELECT status, COUNT(*) AS n FROM audit_outbox GROUP BY status"
@@ -403,7 +689,17 @@ class OutboxRelay:
             (STATUS_REJECTED, max(1, min(int(rejected_limit), 1000))),
         ).fetchall()
 
+        gap_count = self.db.execute("SELECT COUNT(*) AS n FROM audit_gaps").fetchone()["n"]
+        gaps = self.db.execute(
+            "SELECT gap_id, action, event_type, actor, occurred_at, error "
+            "FROM audit_gaps ORDER BY gap_id DESC LIMIT ?",
+            (max(1, min(int(rejected_limit), 1000)),),
+        ).fetchall()
+
         return {
+            "degraded": gap_count > 0,
+            "audit_gaps": gap_count,
+            "audit_gap_events": [dict(row) for row in gaps],
             "pending": counts[STATUS_PENDING],
             "delivered": counts[STATUS_DELIVERED],
             "rejected": counts[STATUS_REJECTED],

@@ -45,6 +45,17 @@ auth database and are shown by the owner-only
   the chain to detect deleted or forged receipts.
 - **Alerting.** Pending and refused events are visible on
   request but do not raise an alert.
+- **Audit gaps.** A restrictive change saved without its
+  event (because only the outbox write failed) leaves an
+  `audit_gaps` row in the auth database. Gaps are not
+  sent to the log, raise no alert, and cannot be
+  acknowledged. Whether and how to forward a gap notice
+  to the log once the outbox works again needs a
+  decision.
+- **Whole auth database failure.** Not covered by the
+  outbox or the gap fallback. An independent emergency
+  mechanism is tracked in existence-granted issue #13 and
+  is a pre-deployment safety gate.
 
 ## Verification before export
 

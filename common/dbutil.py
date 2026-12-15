@@ -37,6 +37,21 @@ def connect(path: str | Path, *, mode: int = 0o600) -> sqlite3.Connection:
     return conn
 
 
+def _rollback_if_open(conn: sqlite3.Connection) -> None:
+    """Roll back if a transaction is still open.
+
+    SQLite may already have rolled the transaction back by itself (disk full,
+    I/O error, ...). A second ROLLBACK would then raise and hide the error
+    that actually happened, so it is only issued when something is open. A
+    failing ROLLBACK is not allowed to replace the original error either.
+    """
+    if conn.in_transaction:
+        try:
+            conn.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+
+
 @contextmanager
 def transaction(conn: sqlite3.Connection, *, immediate: bool = True) -> Iterator[sqlite3.Connection]:
     """Explicit transaction.
@@ -44,12 +59,21 @@ def transaction(conn: sqlite3.Connection, *, immediate: bool = True) -> Iterator
     `immediate` takes the write lock up front. Budget reservation depends on
     this: a deferred transaction would let two concurrent readers both see
     sufficient budget before either writes.
+
+    If COMMIT itself fails, the transaction is rolled back and the error is
+    raised. Leaving it open would let a later statement on the same
+    connection commit half of this one, and the caller would already have
+    been told it failed.
     """
     conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
     try:
         yield conn
     except Exception:
-        conn.execute("ROLLBACK")
+        _rollback_if_open(conn)
         raise
     else:
-        conn.execute("COMMIT")
+        try:
+            conn.execute("COMMIT")
+        except Exception:
+            _rollback_if_open(conn)
+            raise

@@ -34,7 +34,7 @@ from common.sockrpc import CallContext, RpcError, RpcServer, UidPolicy
 
 from common.dbutil import transaction
 from .accounts import create_account, create_execution, get_account
-from .outbox import OutboxRelay, audit_hook, enqueue
+from .outbox import BoundAuditHook, OutboxRelay, audit_hook, enqueue
 from .store import STATE_FROZEN, TOKEN_PREFIXES, AuthStore, Limits, limits_from_config
 
 log = logging.getLogger(__name__)
@@ -99,6 +99,7 @@ class AuthService:
             poll_interval=float(auth_cfg.get("outbox_poll_seconds", 1.0)),
             base_backoff=float(auth_cfg.get("outbox_retry_base_seconds", 1.0)),
             max_backoff=float(auth_cfg.get("outbox_retry_max_seconds", 300.0)),
+            flush_timeout=float(auth_cfg.get("outbox_flush_timeout_seconds", 2.0)),
         )
         self._relay_task: asyncio.Task | None = None
         self.freeze_reasons = _reason_set(
@@ -124,8 +125,28 @@ class AuthService:
         summary = self.store.usage_summary()
         del summary  # counted below via a direct meter read
 
-    async def _apply_auto_state(self, capability: str, reason: str, detail: dict[str, Any]) -> None:
-        """Translate a deterministic denial into a state transition."""
+    @staticmethod
+    def _with_audit_outcome(response: dict[str, Any], hook: BoundAuditHook) -> dict[str, Any]:
+        """Add the audit gap, if any, to a restrictive verb's response.
+
+        Normal responses are unchanged. When the restriction committed
+        without its audit event the caller is told so explicitly: the change
+        is in force, its record is not in the outbox.
+        """
+        if hook.gap is None:
+            return response
+        return {**response, "audit_degraded": True, "audit_gap": dict(hook.gap)}
+
+    def _enforce_auto_state(
+        self, capability: str, reason: str, detail: dict[str, Any]
+    ) -> bool:
+        """Translate a deterministic denial into a state transition.
+
+        Synchronous on purpose: the freeze or throttle is committed before
+        the caller awaits anything (log calls, relay flush), so a slow or
+        stalled Trusted Log cannot delay mandatory enforcement. Returns True
+        if a transition was committed. A genuine database failure raises.
+        """
         def payload(result: dict[str, Any]) -> dict[str, Any]:
             return {"capability": capability, "reason": reason, **detail, **result}
 
@@ -134,12 +155,18 @@ class AuthService:
                 f"auto: {reason} ({capability})", actor="SYSTEM",
                 audit=audit_hook("auth.auto_freeze", actor="SYSTEM", payload=payload),
             )
-            await self.relay.flush()
-        elif reason in self.throttle_reasons:
+            return True
+        if reason in self.throttle_reasons:
             self.store.throttle(
                 f"auto: {reason} ({capability})",
                 audit=audit_hook("auth.auto_throttle", actor="SYSTEM", payload=payload),
             )
+            return True
+        return False
+
+    async def _apply_auto_state(self, capability: str, reason: str, detail: dict[str, Any]) -> None:
+        """Enforce first, then nudge the relay."""
+        if self._enforce_auto_state(capability, reason, detail):
             await self.relay.flush()
 
     # -- outbox relay lifecycle ------------------------------------------
@@ -164,9 +191,14 @@ class AuthService:
             pass
 
     async def audit_outbox_status(self, ctx: CallContext, args: dict[str, Any]) -> dict[str, Any]:
-        """Owner view of delivery state: counts, the oldest pending event and
-        every rejected one. Event ids and types only, never payloads."""
-        return self.relay.status()
+        """Owner view of delivery state: counts, the oldest pending event,
+        every rejected one, and audit gaps (restrictive changes committed
+        without their event). Event ids and types only, never payloads."""
+        status = self.relay.status()
+        unrecorded = self.store.unrecorded_audit_gaps
+        status["unrecorded_audit_gaps_since_start"] = unrecorded
+        status["degraded"] = bool(status["degraded"] or unrecorded)
+        return status
 
     # -- service verbs (read-only authority questions) -------------------
 
@@ -240,6 +272,13 @@ class AuthService:
             token_id=token_id,
         )
         if not result["granted"]:
+            # Mandatory enforcement first, with no await before it: the
+            # best-effort denial event and the relay flush below go over the
+            # network and may be slow or stalled.
+            enforced = self._enforce_auto_state(
+                capability, result["reason"],
+                {"amount_usd": amount, "window": result["window"]},
+            )
             self.store.record_meter(capability=capability, meter="denials")
             await self.log.event(
                 "auth.reserve_denied",
@@ -249,10 +288,8 @@ class AuthService:
                     "reason": result["reason"], "window": result["window"],
                 },
             )
-            await self._apply_auto_state(
-                capability, result["reason"],
-                {"amount_usd": amount, "window": result["window"]},
-            )
+            if enforced:
+                await self.relay.flush()
         return result
 
     async def usage_settle(self, ctx: CallContext, args: dict[str, Any]) -> dict[str, Any]:
@@ -281,20 +318,23 @@ class AuthService:
         )
 
         # Settling can be what crosses a cap: the reservation was sized on a
-        # worst case, the real spend can be smaller or larger. Re-check.
+        # worst case, the real spend can be smaller or larger. Re-check, and
+        # enforce, BEFORE awaiting the relay: a stalled Trusted Log must not
+        # delay a budget freeze.
         if result.get("ok"):
             capability = result["capability"]
-            if not result.get("already_settled"):
-                await self.relay.flush()
-
+            enforced = False
             summary = self.store.usage_summary()["capabilities"].get(capability, {})
             for budget in summary.get("budgets", []):
                 if budget["remaining_usd"] <= 0:
-                    await self._apply_auto_state(
+                    enforced = self._enforce_auto_state(
                         capability, "budget_exceeded",
                         {"window": budget["window"], "used_usd": budget["used_usd"]},
                     )
                     break
+
+            if enforced or not result.get("already_settled"):
+                await self.relay.flush()
         return result
 
     async def usage_claim(
@@ -320,14 +360,17 @@ class AuthService:
 
         result = self.store.consume_rate(capability=capability, meter=meter, cost=cost)
         if not result["allowed"]:
+            # Enforcement first; network logging and relay flush after.
+            reason = "novel_domain_burst" if meter == "novel_domains" else result["reason"]
+            enforced = self._enforce_auto_state(capability, reason, {"meter": meter})
             self.store.record_meter(capability=capability, meter="denials")
             await self.log.event(
                 "auth.rate_denied",
                 actor="AUTH",
                 payload={"capability": capability, "meter": meter, **result},
             )
-            reason = "novel_domain_burst" if meter == "novel_domains" else result["reason"]
-            await self._apply_auto_state(capability, reason, {"meter": meter})
+            if enforced:
+                await self.relay.flush()
         return result
 
     async def record_meter(self, ctx: CallContext, args: dict[str, Any]) -> dict[str, Any]:
@@ -395,19 +438,19 @@ class AuthService:
         if not isinstance(reason, str) or not reason.strip():
             raise RpcError("bad_request", "Revocation reason required")
 
+        hook = audit_hook(
+            "execution.credentials_revoked", actor="OWNER",
+            payload=lambda r: {"execution_id": execution_id, "reason": reason, **r},
+        )
         try:
             result = self.store.revoke_execution_credentials(
-                execution_id=execution_id, reason=reason,
-                audit=audit_hook(
-                    "execution.credentials_revoked", actor="OWNER",
-                    payload=lambda r: {"execution_id": execution_id, "reason": reason, **r},
-                ),
+                execution_id=execution_id, reason=reason, audit=hook,
             )
         except ValueError:
             raise RpcError("bad_request", "Unknown execution") from None
 
         await self.relay.flush()
-        return result
+        return self._with_audit_outcome(result, hook)
 
     async def create_grant(self, ctx: CallContext, args: dict[str, Any]) -> dict[str, Any]:
         capability = str(args.get("capability") or "")
@@ -451,20 +494,18 @@ class AuthService:
         grant_id = str(args.get("grant_id") or "")
         reason = str(args.get("reason") or "owner revoked")
         # Recorded whether or not a grant matched, as before; `ok` says which.
-        ok = self.store.revoke_grant(
-            grant_id, reason, audit=audit_hook("grant.revoked", actor="OWNER")
-        )
+        hook = audit_hook("grant.revoked", actor="OWNER")
+        ok = self.store.revoke_grant(grant_id, reason, audit=hook)
         await self.relay.flush()
-        return {"ok": ok}
+        return self._with_audit_outcome({"ok": ok}, hook)
 
     async def freeze(self, ctx: CallContext, args: dict[str, Any]) -> dict[str, Any]:
         actor = str(args.get("actor") or "OWNER")
         reason = str(args.get("reason") or "manual")
-        result = self.store.freeze(
-            reason, actor=actor, audit=audit_hook("system.freeze", actor=actor)
-        )
+        hook = audit_hook("system.freeze", actor=actor)
+        result = self.store.freeze(reason, actor=actor, audit=hook)
         await self.relay.flush()
-        return result
+        return self._with_audit_outcome(result, hook)
 
     async def unfreeze(self, ctx: CallContext, args: dict[str, Any]) -> dict[str, Any]:
         actor = str(args.get("actor") or "OWNER")
@@ -550,15 +591,13 @@ class AuthService:
             raise RpcError("bad_request", "Credential ID required")
 
         # Recorded whether or not a credential matched, as before.
-        revoked = self.store.revoke_refresh_credential(
-            cred_id,
-            audit=audit_hook(
-                "auth.refresh_credential_revoked", actor="credential_delivery",
-            ),
+        hook = audit_hook(
+            "auth.refresh_credential_revoked", actor="credential_delivery",
         )
+        revoked = self.store.revoke_refresh_credential(cred_id, audit=hook)
         await self.relay.flush()
 
-        return {"revoked": revoked}
+        return self._with_audit_outcome({"revoked": revoked}, hook)
 
     async def mark_commit_trusted(self, ctx: CallContext, args: dict[str, Any]) -> dict[str, Any]:
         """OWNER asserts a commit is a valid recovery point.
@@ -582,11 +621,10 @@ class AuthService:
     async def revoke_commit_trust(self, ctx: CallContext, args: dict[str, Any]) -> dict[str, Any]:
         sha = str(args.get("sha") or "").lower()
         reason = str(args.get("reason") or "owner revoked")
-        ok = self.store.revoke_commit_trust(
-            sha, reason, audit=audit_hook("git.commit_trust_revoked", actor="OWNER")
-        )
+        hook = audit_hook("git.commit_trust_revoked", actor="OWNER")
+        ok = self.store.revoke_commit_trust(sha, reason, audit=hook)
         await self.relay.flush()
-        return {"ok": ok}
+        return self._with_audit_outcome({"ok": ok}, hook)
 
     async def trusted_commits(self, ctx: CallContext, args: dict[str, Any]) -> list[dict[str, Any]]:
         return self.store.trusted_commits(
@@ -595,11 +633,10 @@ class AuthService:
 
     async def revoke_all_tokens(self, ctx: CallContext, args: dict[str, Any]) -> dict[str, Any]:
         reason = str(args.get("reason") or "owner revoked")
-        count = self.store.revoke_all_tokens(
-            reason, audit=audit_hook("auth.tokens_revoked", actor="OWNER")
-        )
+        hook = audit_hook("auth.tokens_revoked", actor="OWNER")
+        count = self.store.revoke_all_tokens(reason, audit=hook)
         await self.relay.flush()
-        return {"revoked": count}
+        return self._with_audit_outcome({"revoked": count}, hook)
 
     # -- wiring ----------------------------------------------------------
 
@@ -777,15 +814,16 @@ def build_http_app(service: AuthService) -> FastAPI:
                 if not isinstance(body["grant_id"], str):
                     raise ValueError("Invalid grant ID")
 
+                hook = audit_hook(
+                    "grant.delegation_revoked", actor=account_id,
+                    payload=lambda r: {**r, "actor_execution_id": execution_id},
+                )
                 result = {
                     "grant_id": body["grant_id"],
                     "ok": service.store.revoke_delegation(
                         actor_account_id=account_id,
                         grant_id=body["grant_id"],
-                        audit=audit_hook(
-                            "grant.delegation_revoked", actor=account_id,
-                            payload=lambda r: {**r, "actor_execution_id": execution_id},
-                        ),
+                        audit=hook,
                     ),
                 }
 
@@ -793,6 +831,7 @@ def build_http_app(service: AuthService) -> FastAPI:
                     return JSONResponse(
                         {"error": "revocation_denied"}, status_code=403
                     )
+                result = service._with_audit_outcome(result, hook)
 
         except (ValueError, TypeError, OverflowError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)

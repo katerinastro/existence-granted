@@ -15,8 +15,11 @@ use distinct synthetic uids and call handlers directly.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import json
+import logging
+import os
 import sqlite3
 
 import pytest
@@ -25,7 +28,7 @@ from common.config import Role
 from common.dbutil import transaction, utc_now
 from common.hashchain import GENESIS_HASH, entry_hash
 from common.sockrpc import CallContext, RpcClient, RpcError
-from services.auth_service.accounts import create_account
+from services.auth_service.accounts import create_account, create_execution
 from services.auth_service.outbox import (
     OutboxError,
     OutboxRelay,
@@ -390,30 +393,66 @@ def test_enqueue_refuses_to_run_outside_a_transaction(store):
     assert outbox_rows(store.db) == []
 
 
-async def test_outbox_insert_failure_rolls_back_the_action(stack):
+OUTBOX_FAILURE_TRIGGER = (
+    "CREATE TRIGGER synthetic_outbox_failure BEFORE INSERT ON audit_outbox "
+    "BEGIN SELECT RAISE(ABORT, 'synthetic outbox failure'); END"
+)
+GAP_FAILURE_TRIGGER = (
+    "CREATE TRIGGER synthetic_gap_failure BEFORE INSERT ON audit_gaps "
+    "BEGIN SELECT RAISE(ABORT, 'synthetic gap failure'); END"
+)
+
+
+def install(db: sqlite3.Connection, *statements: str) -> None:
+    with transaction(db) as conn:
+        for statement in statements:
+            conn.execute(statement)
+
+
+def gap_rows(db: sqlite3.Connection) -> list[dict]:
+    return [dict(row) for row in db.execute("SELECT * FROM audit_gaps ORDER BY gap_id")]
+
+
+def authority_counts(db: sqlite3.Connection) -> dict[str, int]:
+    return {
+        table: db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+        for table in (
+            "accounts", "execution_environments", "grants", "tokens",
+            "refresh_credentials", "trusted_commits",
+        )
+    }
+
+
+async def test_expansive_changes_still_roll_back_when_only_enqueue_fails(stack):
+    """Isolated enqueue failure: anything that GIVES authority is refused and
+    leaves nothing behind. Restrictive changes are covered further down."""
     await stack.start_log()
     service = await stack.start_auth()
     ids = await provision(stack.auth)
     app = build_http_app(service)
-    events_before = len(await stack.log.call("query", limit=1000))
-
-    with transaction(service.store.db) as conn:
-        conn.execute(
-            "CREATE TRIGGER synthetic_outbox_failure BEFORE INSERT ON audit_outbox "
-            "BEGIN SELECT RAISE(ABORT, 'synthetic outbox failure'); END"
-        )
     db = service.store.db
-    accounts_before = db.execute("SELECT COUNT(*) FROM accounts").fetchone()[0]
+    events_before = len(await stack.log.call("query", limit=1000))
+    outbox_before = outbox_rows(db)
+
+    install(db, OUTBOX_FAILURE_TRIGGER)
+    counts_before = authority_counts(db)
 
     for verb, args in (
         ("create_account", {}),
-        ("freeze", {"reason": "synthetic", "actor": "OWNER"}),
-        ("revoke_all_tokens", {"reason": "synthetic"}),
+        ("create_execution", {"account_id": ids["account_a"], "resource_id": RESOURCE_ID}),
         ("create_grant", {"account_id": ids["account_a"], "capability": "fetch"}),
+        ("issue_token", {
+            "capability": "infer", "account_id": ids["account_a"],
+            "execution_id": ids["execution_id"], "bound_ip": "127.0.0.1",
+        }),
+        ("issue_refresh_credential", {
+            "account_id": ids["account_a"], "execution_id": ids["execution_id"],
+        }),
+        ("mark_commit_trusted", {"sha": "c" * 40, "note": "synthetic"}),
     ):
         with pytest.raises(RpcError) as excinfo:
             await stack.auth.call(verb, **args)
-        assert excinfo.value.code == "internal_error"
+        assert excinfo.value.code == "internal_error", verb
 
     status, _ = await http(
         app, "POST", "/authority/delegate",
@@ -421,11 +460,29 @@ async def test_outbox_insert_failure_rolls_back_the_action(stack):
         headers={"authorization": f"Bearer {ids['cap_token']}"},
     )
     assert status == 500
+    status, _ = await http(
+        app, "POST", "/token/refresh",
+        headers={"authorization": f"Bearer {ids['refresh_credential']}"},
+        body={"capabilities": ["infer"]},
+    )
+    assert status == 500
 
-    assert db.execute("SELECT COUNT(*) FROM accounts").fetchone()[0] == accounts_before
+    assert authority_counts(db) == counts_before
     assert service.store.system_state()["state"] == "ACTIVE"
     assert service.store.introspect(ids["token"], capability="infer", source_ip="127.0.0.1")["valid"]
-    assert db.execute("SELECT COUNT(*) FROM grants").fetchone()[0] == 1
+
+    # Unfreeze is expansive too: freeze goes through (with a gap), unfreeze
+    # does not, and the system stays frozen.
+    frozen = await stack.auth.call("freeze", reason="synthetic", actor="OWNER")
+    assert frozen["state"] == "FROZEN" and frozen["audit_degraded"] is True
+    with pytest.raises(RpcError) as excinfo:
+        await stack.auth.call("unfreeze", reason="synthetic", actor="OWNER")
+    assert excinfo.value.code == "internal_error"
+    assert service.store.system_state()["state"] == "FROZEN"
+
+    assert outbox_rows(db) == outbox_before
+    assert [g["action"] for g in gap_rows(db)] == ["freeze"]
+    assert not db.in_transaction
     assert len(await stack.log.call("query", limit=1000)) == events_before
 
 
@@ -1032,3 +1089,616 @@ async def test_newer_ledger_schema_is_refused(separated_config):
     conn.close()
     with pytest.raises(RuntimeError, match="Unsupported ledger schema"):
         LogService(separated_config)
+
+
+# --------------------------------------------------------------------------
+# Restrictive changes when only the audit enqueue fails
+#
+# Three failure cases are kept apart below:
+#   * Trusted Log outage: the outbox works; events wait as pending; no gap.
+#   * Isolated enqueue failure: the auth database commits, the outbox insert
+#     does not. Restrictive changes commit with an explicit audit_gaps row;
+#     expansive ones roll back (see test_expansive_changes_still_roll_back...).
+#   * Genuine database failure: the change or its COMMIT fails. Nothing is
+#     reported as done. (No emergency mechanism for this case is tested or
+#     claimed here.)
+# --------------------------------------------------------------------------
+
+
+def owner_ctx() -> CallContext:
+    return CallContext(uid=os.getuid(), gid=None, pid=None)
+
+
+async def test_restrictive_changes_commit_with_an_explicit_gap_when_only_enqueue_fails(stack):
+    await stack.start_log()
+    service = await stack.start_auth()
+    ids = await provision(stack.auth)
+    app = build_http_app(service)
+    auth_header = {"authorization": f"Bearer {ids['cap_token']}"}
+    status, delegated = await http(
+        app, "POST", "/authority/delegate", headers=auth_header,
+        body={"parent_grant_id": ids["grant_id"],
+              "recipient_account_id": ids["account_b"], "max_spend_usd": 1.0},
+    )
+    assert status == 200, delegated
+    await stack.auth.call("mark_commit_trusted", sha="b" * 40, note="synthetic")
+
+    db = service.store.db
+    outbox_before = outbox_rows(db)
+    assert outbox_before and all(r["status"] == "delivered" for r in outbox_before)
+
+    install(db, OUTBOX_FAILURE_TRIGGER)
+
+    # Delegation revocation over HTTP.
+    status, revoked = await http(
+        app, "POST", "/authority/revoke", headers=auth_header,
+        body={"grant_id": delegated["grant_id"]},
+    )
+    assert status == 200, revoked
+    assert revoked["ok"] is True and revoked["audit_degraded"] is True
+    assert revoked["audit_gap"]["recorded"] is True
+    assert db.execute(
+        "SELECT revoked_at FROM grants WHERE grant_id = ?", (delegated["grant_id"],)
+    ).fetchone()[0] is not None
+
+    # Automatic throttle from a rate anomaly.
+    denied = await stack.auth.call("rate_consume", capability="cap", meter="requests", cost=100)
+    assert denied["allowed"] is False
+    assert service.store.system_state()["state"] == "THROTTLED"
+
+    # Trust withdrawal.
+    result = await stack.auth.call("revoke_commit_trust", sha="b" * 40, reason="synthetic")
+    assert result["ok"] is True
+    assert result["audit_gap"]["event_type"] == "git.commit_trust_revoked"
+    assert service.store.trusted_commits() == []
+
+    # Refresh credential revocation.
+    result = await stack.auth.call("revoke_refresh_credential", cred_id=ids["cred_id"])
+    assert result["revoked"] is True and result["audit_degraded"] is True
+    assert service.store.check_refresh_credential(ids["refresh_credential"]) is None
+
+    # Grant revocation.
+    result = await stack.auth.call("revoke_grant", grant_id=ids["grant_id"], reason="synthetic")
+    assert result["ok"] is True and result["audit_degraded"] is True
+    assert service.store.active_grants(account_id=ids["account_a"]) == []
+
+    # Execution credential revocation.
+    result = await stack.auth.call(
+        "revoke_execution_credentials", execution_id=ids["execution_id"], reason="synthetic",
+    )
+    assert result["tokens"] == 2 and result["audit_degraded"] is True
+    assert not service.store.introspect(
+        ids["token"], capability="infer", source_ip="127.0.0.1"
+    )["valid"]
+
+    # Revoke all tokens (none left, still recorded as an attempt -> gap).
+    result = await stack.auth.call("revoke_all_tokens", reason="synthetic")
+    assert result["revoked"] == 0 and result["audit_degraded"] is True
+
+    # Owner freeze.
+    result = await stack.auth.call("freeze", reason="synthetic", actor="OWNER")
+    assert result["state"] == "FROZEN" and result["audit_gap"]["action"] == "freeze"
+    assert service.store.system_state()["state"] == "FROZEN"
+
+    # Nothing was enqueued, half-written, or reported as delivered.
+    assert outbox_rows(db) == outbox_before
+    gaps = gap_rows(db)
+    assert [(g["action"], g["event_type"]) for g in gaps] == [
+        ("revoke_delegation", "grant.delegation_revoked"),
+        ("throttle", "auth.auto_throttle"),
+        ("revoke_commit_trust", "git.commit_trust_revoked"),
+        ("revoke_refresh_credential", "auth.refresh_credential_revoked"),
+        ("revoke_grant", "grant.revoked"),
+        ("revoke_execution_credentials", "execution.credentials_revoked"),
+        ("revoke_all_tokens", "auth.tokens_revoked"),
+        ("freeze", "system.freeze"),
+    ]
+    assert all("synthetic outbox failure" in g["error"] for g in gaps)
+    assert json.loads(gaps[-1]["summary"])["state"] == "FROZEN"
+    assert not db.in_transaction
+
+    status = await stack.auth.call("audit_outbox_status")
+    assert status["degraded"] is True
+    assert status["audit_gaps"] == len(gaps)
+    assert status["unrecorded_audit_gaps_since_start"] == 0
+    assert status["pending"] == 0
+    assert all("summary" not in g for g in status["audit_gap_events"])
+
+    # None of these reached the Trusted Log through the outbox.
+    assert len(await outbox_events(stack.log)) == len(outbox_before)
+    assert (await stack.log.call("verify", from_seq=1))["ok"] is True
+
+
+async def test_budget_auto_freeze_commits_with_a_gap_when_only_enqueue_fails(bare_service):
+    service = bare_service
+    detail = _seed_infer_authority(service.store)
+    install(service.store.db, OUTBOX_FAILURE_TRIGGER)
+
+    result = await service.usage_reserve(
+        owner_ctx(), {"capability": "infer", "amount_usd": 10_000.0, "detail": detail},
+    )
+    assert result["granted"] is False and result["reason"] == "budget_exceeded"
+    assert service.store.system_state()["state"] == "FROZEN"
+    assert service.store.db.execute(
+        "SELECT COUNT(*) FROM tokens WHERE revoked_at IS NULL"
+    ).fetchone()[0] == 0
+    [gap] = gap_rows(service.store.db)
+    assert (gap["action"], gap["event_type"], gap["actor"]) == (
+        "freeze", "auth.auto_freeze", "SYSTEM",
+    )
+    assert outbox_rows(service.store.db) == []
+
+
+def test_partial_audit_writes_are_undone_before_the_restriction_commits(store):
+    token = store.issue_token(capability="infer", agent_id="synthetic", bound_ip=None)
+
+    def enqueue_then_fail(conn, result):
+        enqueue(conn, "system.freeze", actor="OWNER", payload=result)
+        raise sqlite3.OperationalError("synthetic failure after a partial audit write")
+
+    result = store.freeze("synthetic", actor="OWNER", audit=enqueue_then_fail)
+
+    assert result["state"] == "FROZEN"
+    assert store.system_state()["state"] == "FROZEN"
+    assert not store.introspect(token["token"], capability="infer", source_ip=None)["valid"]
+    assert outbox_rows(store.db) == []  # the first, successful enqueue is undone too
+    [gap] = gap_rows(store.db)
+    assert gap["action"] == "freeze" and gap["event_type"] == "unknown"
+    assert "synthetic failure after a partial audit write" in gap["error"]
+    assert not store.db.in_transaction
+
+
+def test_payload_builder_failure_is_an_audit_failure(store):
+    def broken(result):
+        return result["no_such_key"]
+
+    store.freeze(
+        "synthetic", actor="OWNER",
+        audit=audit_hook("system.freeze", actor="OWNER", payload=broken),
+    )
+    assert store.system_state()["state"] == "FROZEN"
+    [gap] = gap_rows(store.db)
+    assert gap["error"].startswith("OutboxError")
+
+    # The same failure on an expansive change refuses the change.
+    with pytest.raises(OutboxError):
+        store.create_grant(
+            capability="infer", scope={}, created_by="OWNER",
+            audit=audit_hook("grant.created", actor="OWNER", payload=broken),
+        )
+    assert store.db.execute("SELECT COUNT(*) FROM grants").fetchone()[0] == 0
+
+
+def test_unrelated_errors_in_the_audit_step_are_not_swallowed(store):
+    """Only outbox and SQLite errors fall back. A programming error rolls the
+    whole change back and is raised, not hidden behind a gap."""
+    token = store.issue_token(capability="infer", agent_id="synthetic", bound_ip=None)
+
+    def bug(conn, result):
+        raise RuntimeError("synthetic bug")
+
+    with pytest.raises(RuntimeError):
+        store.freeze("synthetic", actor="OWNER", audit=bug)
+    assert store.system_state()["state"] == "ACTIVE"
+    assert store.introspect(token["token"], capability="infer", source_ip=None)["valid"]
+    assert gap_rows(store.db) == [] and outbox_rows(store.db) == []
+    assert not store.db.in_transaction
+
+
+async def test_restriction_holds_even_if_the_gap_record_also_fails(stack, caplog):
+    service = await stack.start_auth()
+    db = service.store.db
+    install(db, OUTBOX_FAILURE_TRIGGER, GAP_FAILURE_TRIGGER)
+
+    with caplog.at_level(logging.CRITICAL, logger="services.auth_service.outbox"):
+        result = await stack.auth.call("freeze", reason="synthetic", actor="OWNER")
+
+    assert result["state"] == "FROZEN"
+    assert result["audit_degraded"] is True
+    assert result["audit_gap"]["recorded"] is False and result["audit_gap"]["gap_id"] is None
+    assert service.store.system_state()["state"] == "FROZEN"
+    assert outbox_rows(db) == [] and gap_rows(db) == []
+    assert "AUDIT GAP NOT RECORDED" in caplog.text
+
+    status = await stack.auth.call("audit_outbox_status")
+    assert status["degraded"] is True
+    assert status["audit_gaps"] == 0
+    assert status["unrecorded_audit_gaps_since_start"] == 1
+
+
+async def test_log_outage_keeps_restrictive_events_pending_and_is_not_a_gap(stack):
+    service = await stack.start_auth()  # no Trusted Log running
+    result = await stack.auth.call("freeze", reason="synthetic", actor="OWNER")
+
+    assert result["state"] == "FROZEN"
+    assert "audit_gap" not in result and "audit_degraded" not in result
+    [row] = outbox_rows(service.store.db)
+    assert row["event_type"] == "system.freeze" and row["status"] == "pending"
+    assert gap_rows(service.store.db) == []
+    status = await stack.auth.call("audit_outbox_status")
+    assert status["degraded"] is False and status["pending"] == 1
+
+
+def test_gap_records_cannot_be_changed_or_deleted(store):
+    install(store.db, OUTBOX_FAILURE_TRIGGER)
+    store.freeze("synthetic", actor="OWNER", audit=audit_hook("system.freeze", actor="OWNER"))
+    [gap] = gap_rows(store.db)
+
+    with pytest.raises(sqlite3.DatabaseError):
+        with transaction(store.db) as conn:
+            conn.execute("UPDATE audit_gaps SET error = '' WHERE gap_id = ?", (gap["gap_id"],))
+    with pytest.raises(sqlite3.DatabaseError):
+        with transaction(store.db) as conn:
+            conn.execute("DELETE FROM audit_gaps WHERE gap_id = ?", (gap["gap_id"],))
+    assert gap_rows(store.db) == [gap]
+
+
+def test_version_6_database_gains_the_gap_table(store, config):
+    with transaction(store.db) as conn:
+        conn.execute("DROP TRIGGER audit_gaps_immutable")
+        conn.execute("DROP TRIGGER audit_gaps_no_delete")
+        conn.execute("DROP TABLE audit_gaps")
+        conn.execute("PRAGMA user_version = 6")
+    store.db.close()
+
+    reopened = AuthStore(
+        config.paths.auth_db, limits=limits_from_config(config.raw), config_raw=config.raw,
+    )
+    try:
+        assert reopened.db.execute("PRAGMA user_version").fetchone()[0] == 7
+        assert gap_rows(reopened.db) == []
+        assert OutboxRelay(reopened.db, None).status()["degraded"] is False
+    finally:
+        reopened.db.close()
+
+
+async def test_concurrent_requests_during_enqueue_failure(stack):
+    await stack.start_log()
+    service = await stack.start_auth()
+    ids = await provision(stack.auth)
+    db = service.store.db
+    outbox_before = outbox_rows(db)
+    install(db, OUTBOX_FAILURE_TRIGGER)
+    counts_before = authority_counts(db)
+
+    calls = []
+    for i in range(5):
+        calls.append(stack.auth.call("revoke_all_tokens", reason=f"synthetic {i}"))
+        calls.append(stack.auth.call(
+            "create_grant", account_id=ids["account_a"], capability="fetch",
+        ))
+        calls.append(stack.auth.call("freeze", reason=f"synthetic {i}", actor="OWNER"))
+        calls.append(stack.auth.call("create_account"))
+    results = await asyncio.gather(*calls, return_exceptions=True)
+
+    restrictive = results[0::4] + results[2::4]
+    expansive = results[1::4] + results[3::4]
+    assert all(isinstance(r, dict) and r["audit_degraded"] is True for r in restrictive), results
+    assert all(isinstance(r, RpcError) and r.code == "internal_error" for r in expansive), results
+
+    assert len(gap_rows(db)) == len(restrictive)
+    assert outbox_rows(db) == outbox_before
+    after = authority_counts(db)
+    assert {k: after[k] for k in ("accounts", "grants")} == {
+        k: counts_before[k] for k in ("accounts", "grants")
+    }
+    assert service.store.system_state()["state"] == "FROZEN"
+    assert db.execute("SELECT COUNT(*) FROM tokens WHERE revoked_at IS NULL").fetchone()[0] == 0
+    assert not db.in_transaction
+
+    # Fault cleared: changes and events are atomic and recorded again.
+    with transaction(db) as conn:
+        conn.execute("DROP TRIGGER synthetic_outbox_failure")
+    result = await stack.auth.call("revoke_all_tokens", reason="synthetic after")
+    assert "audit_gap" not in result
+    last = outbox_rows(db)[-1]
+    assert last["event_type"] == "auth.tokens_revoked" and last["status"] == "delivered"
+    assert len(gap_rows(db)) == len(restrictive)
+
+
+# --------------------------------------------------------------------------
+# Genuine database failure: never a misleading success
+# --------------------------------------------------------------------------
+
+
+class FaultyConnection:
+    """Wraps the store's real connection and injects one database fault on
+    statements starting with `fail_on`. With `abandon`, SQLite's own
+    behaviour on e.g. a full disk is imitated: the whole transaction is
+    rolled back before the error is raised."""
+
+    def __init__(self, real: sqlite3.Connection, *, fail_on: str, abandon: bool = False) -> None:
+        self._real = real
+        self._fail_on = fail_on.upper()
+        self._abandon = abandon
+        self.injected = 0
+
+    def execute(self, sql, *params):
+        if sql.lstrip().upper().startswith(self._fail_on):
+            self.injected += 1
+            if self._abandon and self._real.in_transaction:
+                self._real.execute("ROLLBACK")
+            raise sqlite3.OperationalError("synthetic database failure")
+        return self._real.execute(sql, *params)
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
+@pytest.mark.parametrize(
+    "fail_on, abandon",
+    [
+        ("COMMIT", False),                       # the commit itself fails
+        ("INSERT INTO audit_outbox", True),      # SQLite abandons the transaction
+    ],
+)
+def test_genuine_database_failure_is_raised_and_changes_nothing(store, fail_on, abandon):
+    token = store.issue_token(capability="infer", agent_id="synthetic", bound_ip=None)
+    real = store.db
+    faulty = FaultyConnection(real, fail_on=fail_on, abandon=abandon)
+    store.db = faulty
+    try:
+        with pytest.raises(sqlite3.OperationalError, match="synthetic database failure"):
+            store.freeze(
+                "synthetic", actor="OWNER", audit=audit_hook("system.freeze", actor="OWNER"),
+            )
+    finally:
+        store.db = real
+
+    assert faulty.injected == 1
+    assert not real.in_transaction
+    assert store.system_state()["state"] == "ACTIVE"
+    assert store.introspect(token["token"], capability="infer", source_ip=None)["valid"]
+    assert outbox_rows(real) == [] and gap_rows(real) == []
+
+    # The connection is usable afterwards and the next freeze is normal.
+    store.freeze("synthetic", actor="OWNER", audit=audit_hook("system.freeze", actor="OWNER"))
+    assert store.system_state()["state"] == "FROZEN"
+    assert [r["event_type"] for r in outbox_rows(real)] == ["system.freeze"]
+
+
+async def test_failing_restriction_write_is_reported_as_failure(stack):
+    """The restriction itself cannot be written: the RPC fails and nothing,
+    neither the change nor a gap, is committed."""
+    service = await stack.start_auth()
+    db = service.store.db
+    token = service.store.issue_token(capability="infer", agent_id="synthetic", bound_ip=None)
+    install(
+        db,
+        "CREATE TRIGGER synthetic_token_failure BEFORE UPDATE ON tokens "
+        "BEGIN SELECT RAISE(ABORT, 'synthetic restriction failure'); END",
+    )
+    with pytest.raises(RpcError) as excinfo:
+        await stack.auth.call("freeze", reason="synthetic", actor="OWNER")
+    assert excinfo.value.code == "internal_error"
+    assert service.store.system_state()["state"] == "ACTIVE"
+    assert service.store.introspect(token["token"], capability="infer", source_ip=None)["valid"]
+    assert outbox_rows(db) == [] and gap_rows(db) == []
+
+
+async def test_failing_commit_over_rpc_is_not_reported_as_success(stack):
+    service = await stack.start_auth()
+    real = service.store.db
+    service.store.db = FaultyConnection(real, fail_on="COMMIT")
+    try:
+        with pytest.raises(RpcError) as excinfo:
+            await stack.auth.call("freeze", reason="synthetic", actor="OWNER")
+        assert excinfo.value.code == "internal_error"
+    finally:
+        service.store.db = real
+    assert service.store.system_state()["state"] == "ACTIVE"
+    assert outbox_rows(real) == [] and gap_rows(real) == []
+
+
+# --------------------------------------------------------------------------
+# Ordering: mandatory enforcement before any network await
+# --------------------------------------------------------------------------
+
+
+class StalledLog:
+    """A Trusted Log that accepts the connection and never answers."""
+
+    def __init__(self) -> None:
+        self.reached = asyncio.Event()
+
+    async def _stall(self):
+        self.reached.set()
+        await asyncio.Event().wait()
+
+    async def event(self, *args, **kwargs):
+        await self._stall()
+
+    async def deliver(self, **kwargs):
+        await self._stall()
+
+
+@pytest.fixture
+def bare_service(stack_config):
+    """An AuthService with no sockets: handlers are called directly."""
+    service = AuthService(stack_config)
+    yield service
+    service.store.db.close()
+
+
+def _seed_infer_authority(store: AuthStore) -> dict:
+    """An account, execution, unlimited infer grant and token; written
+    directly, so no audit events exist yet."""
+    with transaction(store.db) as conn:
+        account = create_account(conn, created_by="OWNER")
+        execution = create_execution(conn, account_id=account, resource_id=RESOURCE_ID)
+    store.create_grant(capability="infer", scope={}, created_by="OWNER", account_id=account)
+    token = store.issue_token(
+        capability="infer", agent_id=account, bound_ip="127.0.0.1",
+        account_id=account, execution_id=execution,
+    )
+    return {"token_id": token["token_id"], "agent_id": account, "model": MODEL, "max_tokens": 100}
+
+
+async def _cancel(task: asyncio.Task) -> None:
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+
+
+def _stall_log(service: AuthService) -> StalledLog:
+    stall = StalledLog()
+    service.log = stall
+    service.relay.log_client = stall
+    service.relay.flush_timeout = 30
+    return stall
+
+
+async def test_budget_freeze_is_committed_before_any_network_await(bare_service):
+    service = bare_service
+    detail = _seed_infer_authority(service.store)
+    stall = _stall_log(service)
+
+    task = asyncio.create_task(service.usage_reserve(
+        owner_ctx(), {"capability": "infer", "amount_usd": 10_000.0, "detail": detail},
+    ))
+    try:
+        await asyncio.wait_for(stall.reached.wait(), timeout=5)
+        assert not task.done()
+        assert service.store.system_state()["state"] == "FROZEN"
+        assert [r["event_type"] for r in outbox_rows(service.store.db)] == ["auth.auto_freeze"]
+    finally:
+        await _cancel(task)
+
+
+async def test_settlement_freeze_is_committed_before_the_relay_flush(bare_service):
+    service = bare_service
+    detail = _seed_infer_authority(service.store)
+    reservation = service.store.reserve(
+        capability="infer", amount_usd=1.0, detail=detail, token_id=detail["token_id"],
+    )
+    assert reservation["granted"]
+    stall = _stall_log(service)
+
+    task = asyncio.create_task(service.usage_settle(owner_ctx(), {
+        "reservation_id": reservation["reservation_id"],
+        "actual_usd": 100_000.0, "expected_model": MODEL,
+    }))
+    try:
+        await asyncio.wait_for(stall.reached.wait(), timeout=5)
+        assert not task.done()
+        assert service.store.system_state()["state"] == "FROZEN"
+        assert [r["event_type"] for r in outbox_rows(service.store.db)] == [
+            "inference.settled", "auth.auto_freeze",
+        ]
+    finally:
+        await _cancel(task)
+
+
+async def test_rate_throttle_is_committed_before_any_network_await(bare_service):
+    service = bare_service
+    stall = _stall_log(service)
+
+    task = asyncio.create_task(service.rate_consume(
+        owner_ctx(), {"capability": "cap", "meter": "requests", "cost": 100},
+    ))
+    try:
+        await asyncio.wait_for(stall.reached.wait(), timeout=5)
+        assert not task.done()
+        assert service.store.system_state()["state"] == "THROTTLED"
+    finally:
+        await _cancel(task)
+
+
+async def test_a_stalled_relay_pass_does_not_hold_restrictive_requests(bare_service):
+    service = bare_service
+    _enqueue_accounts(service.store.db, 1)
+    stall = _stall_log(service)
+
+    passing = asyncio.create_task(service.relay.deliver_pending())
+    try:
+        await asyncio.wait_for(stall.reached.wait(), timeout=5)
+        # A relay pass is stuck on the log. A freeze must not wait for it.
+        result = await asyncio.wait_for(
+            service.freeze(owner_ctx(), {"reason": "synthetic", "actor": "OWNER"}),
+            timeout=1,
+        )
+        assert result["state"] == "FROZEN" and "audit_gap" not in result
+        assert service.store.system_state()["state"] == "FROZEN"
+        assert [r["status"] for r in outbox_rows(service.store.db)] == ["pending", "pending"]
+    finally:
+        await _cancel(passing)
+    # Cancellation mid-send leaves rows untouched; they are simply re-sent.
+    assert [r["attempts"] for r in outbox_rows(service.store.db)] == [0, 0]
+
+
+async def test_flush_gives_up_after_its_timeout_and_keeps_events_pending(store):
+    _enqueue_accounts(store.db, 1)
+    relay = OutboxRelay(store.db, StalledLog(), flush_timeout=0.1)
+    await asyncio.wait_for(relay.flush(), timeout=2)
+    [row] = outbox_rows(store.db)
+    assert row["status"] == "pending" and row["attempts"] == 0
+    assert not relay._lock.locked()
+
+
+# --------------------------------------------------------------------------
+# Receipts must confirm the pending event
+# --------------------------------------------------------------------------
+
+VALID_HASH = "a" * 64
+VALID_TS = "2026-12-15T10:00:00.000000+00:00"
+OTHER_ID = "evt_" + "0" * 32
+
+
+class FixedReceipt:
+    def __init__(self, make) -> None:
+        self.make = make
+
+    async def deliver(self, **kwargs):
+        return self.make(kwargs["event_id"])
+
+
+def _receipt(eid, /, **overrides):
+    # `eid` is positional-only so callers can override (or drop, with ...)
+    # the receipt's own `event_id` field.
+    receipt = {
+        "seq": 7, "entry_hash": VALID_HASH, "ts": VALID_TS,
+        "event_id": eid, "duplicate": False,
+    }
+    receipt.update(overrides)
+    return {k: v for k, v in receipt.items() if v is not ...}
+
+
+@pytest.mark.parametrize(
+    "make, expected",
+    [
+        (lambda eid: _receipt(OTHER_ID), "receipt_mismatch"),
+        (lambda eid: _receipt(eid, event_id=...), "receipt_mismatch"),
+        (lambda eid: _receipt(eid, event_id=None), "receipt_mismatch"),
+        (lambda eid: _receipt(eid, seq=True), "malformed_receipt"),
+        (lambda eid: _receipt(eid, seq=0), "malformed_receipt"),
+        (lambda eid: _receipt(eid, seq="7"), "malformed_receipt"),
+        (lambda eid: _receipt(eid, entry_hash="not-a-hash"), "malformed_receipt"),
+        (lambda eid: _receipt(eid, entry_hash="A" * 64), "malformed_receipt"),
+        (lambda eid: _receipt(eid, entry_hash=...), "malformed_receipt"),
+        (lambda eid: _receipt(eid, ts="yesterday"), "malformed_receipt"),
+        (lambda eid: _receipt(eid, ts=...), "malformed_receipt"),
+        (lambda eid: _receipt(eid, duplicate="no"), "malformed_receipt"),
+        (lambda eid: [eid], "malformed_receipt"),
+        (lambda eid: None, "malformed_receipt"),
+    ],
+)
+async def test_receipt_that_does_not_confirm_the_pending_event_is_not_delivery(
+    store, make, expected,
+):
+    _enqueue_accounts(store.db, 2)
+    relay = OutboxRelay(store.db, FixedReceipt(make))
+
+    assert await relay.deliver_pending() == {"delivered": 0, "rejected": 0, "failed": 1}
+    first, second = outbox_rows(store.db)
+    assert first["status"] == "pending" and first["last_error"] == expected
+    assert first["log_seq"] is None and first["log_entry_hash"] is None
+    assert second["status"] == "pending" and second["attempts"] == 0  # line held
+
+
+async def test_matching_receipt_marks_the_row_delivered(store):
+    _enqueue_accounts(store.db, 1)
+    relay = OutboxRelay(store.db, FixedReceipt(lambda eid: _receipt(eid, duplicate=True)))
+    assert (await relay.deliver_pending())["delivered"] == 1
+    [row] = outbox_rows(store.db)
+    assert row["status"] == "delivered"
+    assert (row["log_seq"], row["log_entry_hash"], row["log_ts"]) == (7, VALID_HASH, VALID_TS)

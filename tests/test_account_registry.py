@@ -111,10 +111,10 @@ def test_migration_preserves_existing_data(store, config):
     )
 
     try:
-        # 6 = current schema, including the audit outbox.
+        # 7 = current schema, including the audit outbox and audit gaps.
         assert reopened.db.execute(
             "PRAGMA user_version"
-        ).fetchone()[0] == 6
+        ).fetchone()[0] == 7
 
         assert reopened.introspect(
             token["token"],
