@@ -48,6 +48,188 @@ It cannot delegate more authority than it holds.
 Permissions can be withdrawn according to the
 revocation rules of the grant.
 
+### Audit events (transactional outbox)
+
+Every authority change listed below writes its audit
+event into the `audit_outbox` table of the auth database,
+in the same transaction as the change. For changes that
+give authority, either both are saved or neither is: if
+the event cannot be saved, the change is undone and the
+request fails. Changes that take authority away are
+handled differently when only the event cannot be saved;
+see "When the audit event cannot be written" below.
+
+A relay inside the auth service sends saved events to the
+[Trusted Log](trusted-log.md):
+
+- Right after each change, and in the background every
+  second. The "right after" attempt never waits behind a
+  delivery that is already running, and gives up after
+  2 seconds (`auth.outbox_flush_timeout_seconds`); the
+  event stays pending and the background relay sends it.
+- In the order the changes were saved. If an event
+  cannot be sent, later events wait behind it.
+- On failure it waits before trying again, starting at
+  1 second and doubling up to 5 minutes.
+- An event is marked delivered only after the log
+  returns a receipt for that same event: the receipt's
+  `event_id` must match the pending event, `seq` must be
+  a positive integer, `entry_hash` a 64-character
+  lowercase hex hash, and `ts` an ISO 8601 time. A
+  receipt that fails these checks is not treated as
+  delivery; the event stays pending with the error
+  `malformed_receipt` or `receipt_mismatch` and is tried
+  again later.
+- If the log refuses an event for good (for example the
+  id is already used with different content), the event
+  is marked `rejected`, kept, and skipped. That one event
+  is then missing from the log.
+- Events still waiting are kept across restarts.
+
+Delivery is at least once. If the log stored an event but
+the confirmation was lost (crash, timeout, shutdown), the
+event is sent again; the log recognises its id and
+returns the original receipt, so it is stored once.
+
+Each event has a random stable id, a content version, and
+the time the change was made (`occurred_at`). The log's
+own `ts` is when it arrived. Order in the log matches the
+order of changes in this service, apart from rejected
+events. It says nothing about the order relative to other
+services' events.
+
+Secrets are removed before the event is saved: issued
+tokens and refresh credentials are never passed to the
+event, and other values go through the same redaction as
+the log.
+
+The owner can call `audit_outbox_status` over the Unix
+socket to see how many events are pending, delivered and
+rejected, the oldest pending event with its last error,
+and every rejected event. Payloads are not shown.
+
+Rows are never deleted automatically. Database triggers
+stop event content from being changed, delivered and
+rejected rows from going back to pending, and
+undelivered rows from being deleted.
+
+#### When the audit event cannot be written
+
+Three different situations are handled differently.
+
+**1. The Trusted Log is down.** Nothing special happens.
+Changes and their events are saved together; events stay
+pending in the outbox and are delivered when the log is
+back. This is not an audit gap.
+
+**2. Only the audit event cannot be saved** (for example
+the outbox insert hits a constraint or trigger, or the
+event payload cannot be built), while the auth database
+can still save the change itself.
+
+- Changes that **give** authority are undone and the
+  request fails, as before: creating accounts,
+  executions and grants, delegation, issuing tokens and
+  refresh credentials (including `/token/refresh`),
+  unfreezing, and marking a commit trusted. Inference
+  settlement is also kept all-or-nothing.
+- Changes that **take** authority away still take effect:
+  `freeze`, automatic freeze (budget) and automatic
+  throttle (rate), `revoke_all_tokens`,
+  `revoke_refresh_credential`,
+  `revoke_execution_credentials`, `revoke_grant`,
+  `/authority/revoke`, and `revoke_commit_trust`.
+
+  For these, the failed event write is undone to a
+  savepoint, so no partial event is left behind. In its
+  place, a row is written to the `audit_gaps` table in
+  the same transaction as the change. The change and the
+  gap row are saved together or not at all. Gap rows
+  cannot be changed or deleted (database triggers).
+
+  The response says so explicitly: it gains
+  `"audit_degraded": true` and an `audit_gap` object
+  (`gap_id`, `action`, `event_type`, `error`,
+  `recorded`). A CRITICAL line is written to the service
+  log. If the gap row cannot be written either, the
+  change still takes effect, `recorded` is `false`, a
+  CRITICAL `AUDIT GAP NOT RECORDED` line is written, and
+  an in-memory counter is raised (lost on restart).
+
+  Which changes may use this fallback is fixed per store
+  method, not chosen by the caller. Only outbox errors
+  and SQLite errors from the audit step use it. Any other
+  error undoes the whole change and fails the request.
+
+**3. The auth database itself fails** (the change cannot
+be written, the commit fails, or SQLite abandons the
+transaction, e.g. disk full). The request fails and
+nothing is reported as done; no gap row is written.
+There is no separate emergency path for this case yet;
+see Limitations.
+
+Mandatory enforcement happens before any network wait.
+When a reservation or rate limit is refused, or a
+settlement crosses a budget, the automatic freeze or
+throttle is saved first. Only then does the service send
+the best-effort denial event to the log and nudge the
+relay. A slow or stalled Trusted Log cannot delay it.
+
+`audit_outbox_status` also reports:
+
+- `audit_gaps`: number of gap rows, and
+  `audit_gap_events`: the most recent ones (no summary).
+- `unrecorded_audit_gaps_since_start`: gaps whose gap
+  row could not be written, since the service started.
+- `degraded`: true if either of the above is non-zero.
+  It stays true while any gap row exists; there is no
+  command to acknowledge a gap.
+
+Changes that were saved with a gap are **not** in the
+Trusted Log and are not sent there later.
+
+#### What is recorded
+
+| Path | Event | Recorded when |
+|---|---|---|
+| `create_account` (owner) | `account.created` | Always |
+| `create_execution` (owner) | `execution.created` | Always |
+| `revoke_execution_credentials` (owner) | `execution.credentials_revoked` | Execution exists |
+| `create_grant` (owner) | `grant.created` | Always |
+| `revoke_grant` (owner) | `grant.revoked` | Always, with `ok` |
+| `freeze` (owner, killswitch) | `system.freeze` | Always |
+| `unfreeze` (owner) | `system.unfreeze` | Always |
+| `issue_token` (owner) | `auth.token_issued` | Always |
+| `revoke_all_tokens` (owner) | `auth.tokens_revoked` | Always, with count |
+| `issue_refresh_credential` (delivery) | `auth.refresh_credential_issued` | Always |
+| `revoke_refresh_credential` (delivery) | `auth.refresh_credential_revoked` | Always, with `revoked` |
+| `mark_commit_trusted` (owner) | `git.commit_trusted` | Always |
+| `revoke_commit_trust` (owner) | `git.commit_trust_revoked` | Always, with `ok` |
+| `usage_settle` (inference spend) | `inference.settled` | First settlement only |
+| Budget limit reached | `auth.auto_freeze` | Always |
+| Rate limit reached | `auth.auto_throttle` | Always, also if already frozen |
+| POST /token/refresh | `auth.token_issued` (actor `SUPERVISOR`) | One per token |
+| POST /authority/delegate | `grant.delegated` | Delegation made |
+| POST /authority/revoke | `grant.delegation_revoked` | Revocation made |
+
+"Always, with `ok`" means the attempt is recorded even if
+nothing matched, as before.
+
+Sent directly and best-effort, as before (lost if the log
+is down, not stored in the outbox):
+
+- `auth.token_rejected`, `auth.reserve_denied`,
+  `auth.rate_denied`.
+
+Changes that have never been recorded and still are not:
+
+- A throttle ending on its own when its time runs out.
+- Reservations being made, claimed, released or expired,
+  and the grant invocation counts they use.
+- Rate and denial counters.
+- Settlement of non-inference (fetch) spend.
+- Renaming an account (not reachable through the service).
+
 ## Example
 
 Suppose Account A has permission to spend up to $100
@@ -87,6 +269,8 @@ The agents cannot change these limits themselves.
 | GET | /state | Read the system state from an allowed IP |
 
 Internal services communicate through a Unix socket.
+The owner-only `audit_outbox_status` command reports
+audit event delivery (see above).
 
 ## Implementation
 
@@ -121,14 +305,67 @@ As of December 14, 2026:
   hash chain that verifies.
 - 116 automated tests passed in the full suite.
 
+As of December 15, 2026 (pending test run and owner
+review):
+
+- Authority events go through a transactional outbox and
+  are no longer lost when the Trusted Log is down.
+- The auth database schema is version 6. Older code
+  refuses to open it, so it cannot make changes without
+  recording them.
+- HTTP delegation, revocation and token refresh are
+  tested with the Trusted Log by calling the web
+  application directly in the test process.
+
+As of December 15, 2026, later (pending test run and
+owner review):
+
+- Restrictive changes take effect with an explicit audit
+  gap record when only the audit event cannot be saved.
+  Changes that give authority still undo on that failure.
+- Automatic freeze and throttle are saved before any
+  network call to the log.
+- Delivery receipts are checked against the pending
+  event.
+- The auth database schema is version 7 (adds
+  `audit_gaps`).
+
 ## Limitations
 
-- If the Trusted Log is unavailable, authority actions
-  still succeed but their log events are lost. A
-  Transactional Outbox is planned to fix this; see the
-  [Trusted Log roadmap](trusted-log-roadmap.md).
-- Delegation and revocation over HTTP are not yet
-  covered by Trusted Log integration tests.
+- **Whole auth database failure is not covered.** If the
+  auth database cannot save anything, a freeze or
+  revocation fails and is reported as failed. Nothing
+  else enforces it. An independent emergency mechanism
+  for this case is tracked separately
+  (existence-granted issue #13) and is required before
+  deployment.
+- This service changes only its own database. It does
+  not reach into the proxies or other services: a
+  revocation takes effect there only when they next ask
+  this service (token introspection, reservations).
+- Changes saved with an audit gap never reach the
+  Trusted Log. The gap is visible only in this service's
+  database, its status command and its service log. No
+  alert is sent, and gaps cannot be acknowledged.
+- A gap whose own gap row also failed is counted only in
+  memory and in the service log; the count is lost on
+  restart.
+- The fallback is tested by injecting failures with
+  SQLite triggers and a wrapped connection. Real disk,
+  I/O and corruption failures have not been tested.
+- Denial events are still sent directly and are lost if
+  the Trusted Log is down. Some changes are not recorded
+  at all; see "What is recorded" above.
+- An event the log refuses is kept and shown, but there
+  is no command to resend it.
+- Pending or refused events are visible on request; no
+  alert is raised.
+- Delivered outbox rows are kept indefinitely.
+- Store methods called directly (outside the service, as
+  some unit tests do) record no event unless given an
+  audit hook.
+- HTTP endpoints are not yet tested over a real network
+  connection or HTTPS.
 - Production deployment has not been verified.
 - End-to-end HTTPS and service access controls
   still require integration testing.
