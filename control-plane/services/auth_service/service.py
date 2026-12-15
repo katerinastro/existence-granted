@@ -34,8 +34,16 @@ from common.sockrpc import CallContext, RpcError, RpcServer, UidPolicy
 
 from common.dbutil import transaction
 from .accounts import create_account, create_execution, get_account
+from .authority_inputs import InvalidAuthorityInput, check_amount
 from .outbox import BoundAuditHook, OutboxRelay, audit_hook, enqueue
-from .store import STATE_FROZEN, TOKEN_PREFIXES, AuthStore, Limits, limits_from_config
+from .store import (
+    STATE_FROZEN,
+    TOKEN_PREFIXES,
+    AuthStore,
+    Limits,
+    SystemFrozen,
+    limits_from_config,
+)
 
 log = logging.getLogger(__name__)
 
@@ -76,6 +84,28 @@ def _reason_set(configured, fallback: frozenset[str]) -> frozenset[str]:
 
 #: Consecutive denials within the window before throttling.
 DENIAL_THROTTLE_THRESHOLD = 20
+
+_REQUIRED = object()
+
+
+def _amount_arg(args: dict[str, Any], key: str, *, default: Any = _REQUIRED) -> float:
+    """A numerical RPC argument, validated before the store is touched.
+
+    Replaces `float(args.get(key, 0.0))`, which accepted "nan", "1e999" and
+    true, and turned a missing required amount into a free 0.0. An invalid
+    value is a stable `bad_request`: it changes nothing, writes no audit
+    event, records no denial and triggers no automatic freeze or throttle.
+    """
+    if key in args:
+        value = args[key]
+    elif default is _REQUIRED:
+        raise RpcError("bad_request", f"{key} is required")
+    else:
+        value = default
+    try:
+        return check_amount(value, name=key)
+    except InvalidAuthorityInput as exc:
+        raise RpcError("bad_request", str(exc)) from None
 
 
 class AuthService:
@@ -250,10 +280,7 @@ class AuthService:
 
     async def usage_reserve(self, ctx: CallContext, args: dict[str, Any]) -> dict[str, Any]:
         capability = str(args.get("capability") or "")
-        try:
-            amount = float(args.get("amount_usd", 0.0))
-        except (TypeError, ValueError):
-            raise RpcError("bad_request", "amount_usd must be a number") from None
+        amount = _amount_arg(args, "amount_usd")
 
         detail = args.get("detail") or {}
 
@@ -293,10 +320,7 @@ class AuthService:
         return result
 
     async def usage_settle(self, ctx: CallContext, args: dict[str, Any]) -> dict[str, Any]:
-        try:
-            actual = float(args.get("actual_usd", 0.0))
-        except (TypeError, ValueError):
-            raise RpcError("bad_request", "actual_usd must be a number") from None
+        actual = _amount_arg(args, "actual_usd")
         model = args.get("expected_model")
 
         def settled_payload(result: dict[str, Any]) -> dict[str, Any] | None:
@@ -340,11 +364,13 @@ class AuthService:
     async def usage_claim(
         self, ctx: CallContext, args: dict[str, Any]
     ) -> dict[str, Any]:
+        # Missing or malformed constraints are refused ({"ok": False}) by the
+        # store rather than surfacing as an internal_error.
         return self.store.claim_reservation(
             str(args.get("reservation_id") or ""),
-            expected_model=args["expected_model"],
-            max_output_tokens=args["max_output_tokens"],
-            required_usd=args["required_usd"],
+            expected_model=args.get("expected_model"),
+            max_output_tokens=args.get("max_output_tokens"),
+            required_usd=args.get("required_usd"),
         )
 
     async def usage_release(self, ctx: CallContext, args: dict[str, Any]) -> dict[str, Any]:
@@ -353,10 +379,8 @@ class AuthService:
     async def rate_consume(self, ctx: CallContext, args: dict[str, Any]) -> dict[str, Any]:
         capability = str(args.get("capability") or "")
         meter = str(args.get("meter") or "")
-        try:
-            cost = float(args.get("cost", 1))
-        except (TypeError, ValueError):
-            raise RpcError("bad_request", "cost must be a number") from None
+        # Absent means one unit, as before -- never free.
+        cost = _amount_arg(args, "cost", default=1)
 
         result = self.store.consume_rate(capability=capability, meter=meter, cost=cost)
         if not result["allowed"]:
@@ -377,7 +401,7 @@ class AuthService:
         self.store.record_meter(
             capability=str(args.get("capability") or ""),
             meter=str(args.get("meter") or ""),
-            amount=float(args.get("amount", 1)),
+            amount=_amount_arg(args, "amount", default=1),
         )
         return {"ok": True}
 
@@ -468,25 +492,31 @@ class AuthService:
             raise RpcError("bad_request", "Invalid delegatable flag")
 
         scope = args.get("scope") or {}
-        result = self.store.create_grant(
-            account_id=account_id,
-            capability=capability,
-            scope=scope,
-            created_by=str(args.get("created_by") or "OWNER"),
-            experiment_id=args.get("experiment_id"),
-            request_id=args.get("request_id"),
-            max_spend_usd=args.get("max_spend_usd"),
-            max_invocations=args.get("max_invocations"),
-            expires_in_days=args.get("expires_in_days"),
-            delegatable=delegatable,
-            audit=audit_hook(
-                "grant.created", actor="OWNER",
-                payload=lambda r: {
-                    "account_id": account_id, "capability": capability,
-                    **r, "scope": scope,
-                },
-            ),
-        )
+        try:
+            # The store validates the numerical bounds before opening its
+            # transaction, so a refused grant writes neither a row nor an
+            # audit event. Absent/None bounds keep their existing meaning.
+            result = self.store.create_grant(
+                account_id=account_id,
+                capability=capability,
+                scope=scope,
+                created_by=str(args.get("created_by") or "OWNER"),
+                experiment_id=args.get("experiment_id"),
+                request_id=args.get("request_id"),
+                max_spend_usd=args.get("max_spend_usd"),
+                max_invocations=args.get("max_invocations"),
+                expires_in_days=args.get("expires_in_days"),
+                delegatable=delegatable,
+                audit=audit_hook(
+                    "grant.created", actor="OWNER",
+                    payload=lambda r: {
+                        "account_id": account_id, "capability": capability,
+                        **r, "scope": scope,
+                    },
+                ),
+            )
+        except InvalidAuthorityInput as exc:
+            raise RpcError("bad_request", str(exc)) from None
         await self.relay.flush()
         return result
 
@@ -551,7 +581,11 @@ class AuthService:
                 audit=audit_hook(
                     "auth.token_issued", actor=str(args.get("actor") or "OWNER"),
                 ),
+                # The check above is a fast path; this one is authoritative.
+                deny_if_frozen=True,
             )
+        except SystemFrozen:
+            raise RpcError("frozen", "cannot issue tokens while frozen") from None
         except ValueError:
             raise RpcError("bad_request", "Invalid credential binding") from None
         await self.relay.flush()
@@ -833,6 +867,9 @@ def build_http_app(service: AuthService) -> FastAPI:
                     )
                 result = service._with_audit_outcome(result, hook)
 
+        except SystemFrozen:
+            # Same answer as the fast-path check above.
+            return JSONResponse({"error": "frozen"}, status_code=423)
         except (ValueError, TypeError, OverflowError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
 

@@ -337,9 +337,16 @@ def test_grant_carries_bounds_and_expiry(store):
 
 
 def test_expired_grant_is_not_active(store):
-    store.create_grant(
-        capability="publishing", scope={}, created_by="OWNER", expires_in_days=-1
+    # A non-positive duration is now refused (see test_auth_authority_inputs),
+    # so the expiry is moved into the past directly.
+    grant = store.create_grant(
+        capability="publishing", scope={}, created_by="OWNER", expires_in_days=1
     )
+    past = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+    with transaction(store.db) as conn:
+        conn.execute(
+            "UPDATE grants SET expires_at=? WHERE grant_id=?", (past, grant["grant_id"])
+        )
     assert store.active_grants("publishing") == []
 
 

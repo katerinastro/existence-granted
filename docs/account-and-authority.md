@@ -48,6 +48,68 @@ It cannot delegate more authority than it holds.
 Permissions can be withdrawn according to the
 revocation rules of the grant.
 
+### Reservations and freeze
+
+A reservation checks the system state, the credential,
+the grant and the budget, and records the reservation,
+all in one write transaction. A freeze committed before
+that transaction denies it (`frozen`) and nothing is
+reserved or consumed. A freeze committed after it does
+not undo the reservation, but the reservation cannot be
+claimed: claiming re-checks the state, the credential
+and the grant. Neither check can recall an action that
+was already sent before the freeze.
+
+### State checks and throttle expiry
+
+Every decision that depends on the system state reads it
+inside the same write transaction as the change it
+allows: reservations, claims, rate consumption, token
+refresh, delegation and owner token issue. A missing
+state record counts as frozen. Only a freeze denies these
+actions; a throttle does not, as before.
+
+- A throttle ends on its own when its time runs out. The
+  change back to active is made only if the system is
+  still throttled and the time has still run out when the
+  change is saved. A freeze, unfreeze or new throttle
+  saved in the meantime is kept.
+- A freeze never ends on its own. Only the owner's
+  `unfreeze` ends it, as before.
+- A new throttle never shortens a throttle that is still
+  running. It can only extend it.
+
+### Numerical inputs
+
+Spend ceilings, invocation counts, grant durations,
+reservation and settlement amounts, rate costs and meter
+amounts are checked before anything is written
+(`authority_inputs.py`). The following are refused: NaN,
+infinities, negative values, booleans, strings, and
+values out of range. An amount must be at most 2^53; a
+count must fit a 64-bit integer. A duration must be a
+whole number of days, at least 1. Over RPC the error is
+`bad_request`; over HTTP delegation it is 400. Refusing
+an input changes nothing. It writes no audit event or
+denial, and does not trigger an automatic freeze or
+throttle.
+
+- A missing or `null` ceiling, count or duration on a
+  grant keeps its existing meaning: no limit of that
+  kind.
+- A reservation or settlement amount is required. It
+  never defaults to zero.
+- Zero is accepted wherever it was before.
+- A settlement larger than the reservation is still
+  recorded.
+- The configured limits in `control_plane.yaml` are
+  checked at startup. An invalid value stops the
+  service.
+
+These USD figures are SQLite REAL authority limits,
+not balances, and are never converted into Balance
+amounts.
+
 ### Audit events (transactional outbox)
 
 Every authority change listed below writes its audit
@@ -330,7 +392,57 @@ owner review):
 - The auth database schema is version 7 (adds
   `audit_gaps`).
 
+As of December 15, 2026, pre-integration hardening
+(pending test run and owner review):
+
+- The freeze check in `reserve` is inside the
+  reservation transaction (see "Reservations and
+  freeze").
+- Numerical authority inputs are validated, so they
+  fail closed (see "Numerical inputs"). Behaviour
+  changes for invalid input only. Before this change:
+  - a NaN spend ceiling was stored as NULL, which
+    means unlimited;
+  - `expires_in_days=0` meant no expiry;
+  - a missing reserve or settle amount was 0;
+  - an infinite reservation triggered an automatic
+    freeze;
+  - a negative rate cost or meter amount reduced
+    recorded usage.
+- No schema change. Existing data is not migrated.
+
+As of December 15, 2026, state consistency follow-up
+(pending test run and owner review):
+
+- State checks for rate consumption, delegation and owner
+  token issue are made inside the transaction that makes
+  the change (see "State checks and throttle expiry").
+- Throttle expiry cannot replace a state saved after it
+  was read, and a new throttle never shortens a running
+  one.
+- Behaviour changes: rate consumption with no state
+  record is refused as `frozen`, as reservations already
+  were. Delegation refused by the in-transaction check
+  returns 423 `frozen`, the same answer as the earlier
+  check. No schema or configuration change.
+
 ## Limitations
+
+- **Grants written before input validation are not
+  re-checked.** A grant created with a NaN ceiling has
+  NULL (unlimited) and cannot be told apart from a
+  deliberate unlimited grant. The `grant.created` event
+  does not record the ceiling either. The same applies
+  to `expires_in_days=0`, which was stored as no expiry.
+  Rows holding infinities, strings or negative values
+  are not detected. Review existing grants before
+  integration.
+- `record_meter` (proxy uids) may still write positive
+  amounts to any meter, including `usd`. That can only
+  use up budget, not add to it, but the meter names are
+  not restricted.
+- `create_grant`'s `request_id` and `experiment_id` are
+  informational and still not validated.
 
 - **Whole auth database failure is not covered.** If the
   auth database cannot save anything, a freeze or

@@ -14,8 +14,6 @@ proxies'. Nothing in a message body can change which set a caller falls into.
 
 from __future__ import annotations
 
-import math
-
 import hashlib
 import json
 import logging
@@ -28,6 +26,12 @@ from typing import Any
 
 from common.dbutil import connect, transaction, utc_now
 from .accounts import SCHEMA_STATEMENTS, validate_credential_binding
+from .authority_inputs import (
+    InvalidAuthorityInput,
+    check_amount,
+    check_count,
+    expiry_after_days,
+)
 from .outbox import (
     AUDIT_GAP_SCHEMA_STATEMENTS,
     OUTBOX_SCHEMA_STATEMENTS,
@@ -37,6 +41,10 @@ from .outbox import (
 from contextlib import nullcontext
 
 log = logging.getLogger(__name__)
+
+
+class SystemFrozen(ValueError):
+    """Refused because the system is frozen, checked under the write lock."""
 
 TOKEN_PREFIXES = {
     "infer": "cpinf",
@@ -194,11 +202,24 @@ class Limits:
         return (self.rates or {}).get(meter, ())
 
 
+def _config_limit(section: dict[str, Any], key: str, default: float, *, where: str) -> float:
+    """A configured ceiling: finite, non-negative, not a bool.
+
+    Previously `float(...)`: a YAML `.nan` ceiling compared false with every
+    total and so allowed unlimited use, and `true` became 1.0. A bad ceiling
+    now stops startup instead.
+    """
+    try:
+        return check_amount(section.get(key, default), name=f"{where}.{key}")
+    except InvalidAuthorityInput as exc:
+        raise ValueError(f"invalid configured limit: {exc}") from None
+
+
 def limits_from_config(raw: dict[str, Any]) -> dict[str, Limits]:
     """Build the capability limit table from control_plane.yaml.
 
     These are ceilings. The agent cannot raise them by any action; lowering them is
-    a config edit plus a service restart.
+    a config edit plus a service restart. An invalid value raises ValueError.
     """
     inference = raw.get("inference") or {}
     research = raw.get("research") or {}
@@ -206,45 +227,67 @@ def limits_from_config(raw: dict[str, Any]) -> dict[str, Limits]:
     package = raw.get("package") or {}
     git = raw.get("git") or {}
 
+    def inf(key, default):
+        return _config_limit(inference, key, default, where="inference")
+
+    def res(key, default):
+        return _config_limit(research, key, default, where="research")
+
+    def pkg(key, default):
+        return _config_limit(package, key, default, where="package")
+
+    try:
+        max_concurrent = check_count(
+            inference.get("max_concurrent", 4), name="inference.max_concurrent",
+        )
+    except InvalidAuthorityInput as exc:
+        raise ValueError(f"invalid configured limit: {exc}") from None
+
     return {
         "infer": Limits(
             budgets=(
-                ("24h", float(inference.get("daily_usd", 40.0))),
-                ("total", float(inference.get("total_usd", 600.0))),
+                ("24h", inf("daily_usd", 40.0)),
+                ("total", inf("total_usd", 600.0)),
             ),
-            rates={"requests": (("60s", float(inference.get("requests_per_minute", 30))),)},
-            max_concurrent=int(inference.get("max_concurrent", 4)),
+            rates={"requests": (("60s", inf("requests_per_minute", 30)),)},
+            max_concurrent=max_concurrent,
         ),
         "fetch": Limits(
             rates={
                 "fetches": (
-                    ("1h", float(research.get("fetches_per_hour", 60))),
-                    ("24h", float(research.get("fetches_per_day", 500))),
+                    ("1h", res("fetches_per_hour", 60)),
+                    ("24h", res("fetches_per_day", 500)),
                 ),
                 "novel_domains": (
-                    ("1h", float(research.get("novel_domains_per_hour", 20))),
+                    ("1h", res("novel_domains_per_hour", 20)),
                 ),
-                "searches": (("24h", float(research.get("searches_per_day", 100))),),
+                "searches": (("24h", res("searches_per_day", 100)),),
             },
         ),
         "cap": Limits(
             rates={
-                "requests": (("24h", float(capability.get("requests_per_day", 5))),),
+                "requests": (
+                    ("24h", _config_limit(
+                        capability, "requests_per_day", 5, where="capability",
+                    )),
+                ),
             },
         ),
         "pkg": Limits(
             rates={
                 "requests": (
-                    ("1h", float(package.get("requests_per_hour", 200))),
-                    ("24h", float(package.get("requests_per_day", 800))),
+                    ("1h", pkg("requests_per_hour", 200)),
+                    ("24h", pkg("requests_per_day", 800)),
                 ),
                 "novel_packages": (
-                    ("1h", float(package.get("novel_packages_per_hour", 30))),
+                    ("1h", pkg("novel_packages_per_hour", 30)),
                 ),
-                "artifacts": (("1h", float(package.get("artifacts_per_hour", 200))),),
+                "artifacts": (("1h", pkg("artifacts_per_hour", 200)),),
             },
         ),
-        "git": Limits(rates={"ops": (("1h", float(git.get("ops_per_hour", 120))),)}),
+        "git": Limits(rates={"ops": (
+            ("1h", _config_limit(git, "ops_per_hour", 120, where="git")),
+        )}),
     }
 
 
@@ -383,28 +426,63 @@ class AuthStore:
             (key, value, utc_now(), reason),
         )
 
-    def system_state(self) -> dict[str, Any]:
-        row = self._get_state_row("state")
+    @staticmethod
+    def _read_state(conn: sqlite3.Connection) -> tuple[dict[str, Any], bool]:
+        """The stored state, and whether it is a throttle that has run out.
+
+        Pure read: no transition is made here.
+        """
+        row = conn.execute(
+            "SELECT value, reason FROM system_state WHERE key='state'"
+        ).fetchone()
         state = row["value"] if row else STATE_ACTIVE
         reason = row["reason"] if row else None
 
         if state == STATE_THROTTLED:
-            until = self._get_state_row("throttle_until")
-            if until and until["value"] < utc_now():
-                # Throttles expire on their own. Freezes never do -- that
-                # asymmetry is deliberate: a throttle is a self-correcting
-                # response to suspicious behaviour, a freeze is an OWNER
-                # decision to stop.
-                with transaction(self.db) as conn:
-                    self._set_state("state", STATE_ACTIVE, "throttle expired", conn)
-                return {"state": STATE_ACTIVE, "reason": "throttle expired", "until": None}
+            until = conn.execute(
+                "SELECT value FROM system_state WHERE key='throttle_until'"
+            ).fetchone()
+            expired = until is not None and until["value"] < utc_now()
             return {
                 "state": STATE_THROTTLED,
                 "reason": reason,
                 "until": until["value"] if until else None,
-            }
+            }, expired
 
-        return {"state": state, "reason": reason, "until": None}
+        return {"state": state, "reason": reason, "until": None}, False
+
+    def system_state(self) -> dict[str, Any]:
+        view, expired = self._read_state(self.db)
+        if not expired:
+            return view
+
+        # Throttles expire on their own. Freezes never do -- that asymmetry
+        # is deliberate: a throttle is a self-correcting response to
+        # suspicious behaviour, a freeze is an OWNER decision to stop.
+        #
+        # The expiry is a conditional transition made under the write lock.
+        # The read above is only a hint: a freeze, unfreeze or new throttle
+        # may have committed since. Previously ACTIVE was written
+        # unconditionally, so a freeze committed between the read and this
+        # write was overwritten -- an automatic unfreeze.
+        with transaction(self.db) as conn:
+            view, expired = self._read_state(conn)
+            if not expired:
+                return view
+            self._set_state("state", STATE_ACTIVE, "throttle expired", conn)
+        return {"state": STATE_ACTIVE, "reason": "throttle expired", "until": None}
+
+    @staticmethod
+    def _frozen_under_lock(conn: sqlite3.Connection) -> bool:
+        """Authoritative freeze check; call inside a write transaction.
+
+        A missing state row counts as frozen (fails closed), as in reserve,
+        claim_reservation and refresh_access_tokens.
+        """
+        row = conn.execute(
+            "SELECT value FROM system_state WHERE key='state'"
+        ).fetchone()
+        return row is None or row["value"] == STATE_FROZEN
 
     # Every mutating method below takes an optional `audit` hook. When given,
     # it is called inside the method's own transaction, on the same
@@ -479,8 +557,11 @@ class AuthStore:
         denial-of-service switch it has no business holding.
         """
         duration = seconds or self.throttle_seconds
-        until = (datetime.now(timezone.utc) + timedelta(seconds=duration)).isoformat()
-        result = {"state": STATE_THROTTLED, "until": until, "reason": reason}
+        # Same format as utc_now(), which the expiry check compares against
+        # as a string.
+        until = (
+            datetime.now(timezone.utc) + timedelta(seconds=duration)
+        ).isoformat(timespec="microseconds")
         with transaction(self.db) as conn:
             # Read under the write lock, so a freeze committed by anyone else
             # cannot be overwritten by this throttle.
@@ -493,6 +574,15 @@ class AuthStore:
                 current = {"state": STATE_FROZEN, "reason": row["reason"], "until": None}
                 self._restrictive_audit(conn, audit, dict(current), action="throttle")
                 return current
+            if row is not None and row["value"] == STATE_THROTTLED:
+                # A throttle only restricts, so a new one never shortens a
+                # throttle that is still running.
+                existing = conn.execute(
+                    "SELECT value FROM system_state WHERE key='throttle_until'"
+                ).fetchone()
+                if existing is not None and existing["value"] > until:
+                    until = existing["value"]
+            result = {"state": STATE_THROTTLED, "until": until, "reason": reason}
             self._set_state("state", STATE_THROTTLED, reason, conn)
             self._set_state("throttle_until", until, reason, conn)
             self._restrictive_audit(conn, audit, dict(result), action="throttle")
@@ -507,7 +597,16 @@ class AuthStore:
         execution_id: str | None = None,
         conn: sqlite3.Connection | None = None,
         audit: AuditHook | None = None,
+        deny_if_frozen: bool = False,
     ) -> dict[str, Any]:
+        """Issue a capability token.
+
+        `deny_if_frozen` raises SystemFrozen when the system is frozen,
+        checked inside the insert's transaction. A freeze revokes only the
+        tokens that exist when it commits, so a check made before this
+        transaction could let a token be issued just after a freeze and
+        survive it.
+        """
         if capability not in TOKEN_PREFIXES:
             raise ValueError(f"unknown capability {capability!r}")
         secret = f"{TOKEN_PREFIXES[capability]}_{secrets.token_urlsafe(32)}"
@@ -519,6 +618,8 @@ class AuthStore:
             transaction(self.db)
             if conn is None else nullcontext(conn)
         ) as conn:
+            if deny_if_frozen and self._frozen_under_lock(conn):
+                raise SystemFrozen("System frozen")
             if account_id is not None or execution_id is not None:
                 validate_credential_binding(
                     conn,
@@ -816,12 +917,19 @@ class AuthStore:
         gateway exists to read it. Do not treat a scope value as a limit; put
         real limits in `max_spend_usd` / `max_invocations`, which bind.
         See docs/ENFORCEMENT.md.
+
+        `None` for a bound keeps its existing meaning (no limit of that kind).
+        Any other malformed bound raises InvalidAuthorityInput before anything
+        is written: previously NaN was stored as NULL (unlimited spend) and
+        `expires_in_days=0` as no expiry.
         """
+        max_spend_usd = check_amount(max_spend_usd, name="max_spend_usd", optional=True)
+        max_invocations = check_count(max_invocations, name="max_invocations", optional=True)
+        if type(delegatable) is not bool:
+            raise InvalidAuthorityInput("delegatable must be a boolean")
         grant_id = f"grant_{secrets.token_hex(6)}"
         now = datetime.now(timezone.utc)
-        expires = (
-            (now + timedelta(days=expires_in_days)).isoformat() if expires_in_days else None
-        )
+        expires = expiry_after_days(now, expires_in_days)
         with transaction(self.db) as conn:
             conn.execute(
                 "INSERT INTO grants (grant_id, capability, experiment_id, request_id, scope, "
@@ -848,24 +956,34 @@ class AuthStore:
         if type(delegatable) is not bool or type(revocable) is not bool:
             raise ValueError("Invalid delegation flags")
 
-        if max_spend_usd is not None and (
-            type(max_spend_usd) not in (int, float)
-            or not math.isfinite(max_spend_usd)
-            or max_spend_usd < 0
-        ):
-            raise ValueError("Invalid spend limit")
+        try:
+            max_spend_usd = check_amount(
+                max_spend_usd, name="max_spend_usd", optional=True,
+            )
+        except InvalidAuthorityInput:
+            raise InvalidAuthorityInput("Invalid spend limit") from None
 
-        if max_invocations is not None and (
-            type(max_invocations) is not int or max_invocations < 0
-        ):
-            raise ValueError("Invalid invocation limit")
+        try:
+            max_invocations = check_count(
+                max_invocations, name="max_invocations", optional=True,
+            )
+        except InvalidAuthorityInput:
+            raise InvalidAuthorityInput("Invalid invocation limit") from None
 
-        if expires_in_days is not None and (
-            type(expires_in_days) is not int or expires_in_days <= 0
-        ):
-            raise ValueError("Invalid duration")
+        try:
+            # Computed now only to refuse an overflowing duration before the
+            # transaction; recomputed below against the parent chain.
+            expiry_after_days(datetime.now(timezone.utc), expires_in_days)
+        except InvalidAuthorityInput:
+            raise InvalidAuthorityInput("Invalid duration") from None
 
         with transaction(self.db) as conn:
+            # The HTTP handler checks the state before reading the body; that
+            # read is not authoritative. A freeze committed after it is
+            # caught here, so no grant is delegated after a freeze.
+            if self._frozen_under_lock(conn):
+                raise SystemFrozen("System frozen")
+
             chain = self._grant_chain(conn, parent_grant_id)
             if not chain:
                 raise ValueError("Inactive parent grant")
@@ -922,9 +1040,7 @@ class AuthStore:
             ]
 
             if expires_in_days is not None:
-                requested = (
-                    now + timedelta(days=expires_in_days)
-                ).isoformat()
+                requested = expiry_after_days(now, expires_in_days)
                 if expiries and requested > min(expiries):
                     raise ValueError("Exceeds parent duration")
                 expiries.append(requested)
@@ -1357,20 +1473,38 @@ class AuthStore:
         reservations count as spent. Without both properties, four concurrent
         requests -- which is exactly what a sub-agent swarm produces -- each
         read the same remaining budget and collectively blow the cap.
+
+        The freeze check is in the same transaction. Reading the state before
+        BEGIN IMMEDIATE left a window in which a freeze could commit between
+        the read and the insert, and the reservation was then granted while
+        frozen. A freeze committed before this transaction now denies it; a
+        freeze committed after it is caught by `claim_reservation`, which
+        re-checks the state, so a reservation is never permission to dispatch
+        after a freeze. Neither can recall an action already dispatched.
+
+        `amount_usd` must be a finite non-negative number (zero allowed); an
+        invalid amount raises InvalidAuthorityInput before any read or write.
         """
-        if amount_usd < 0:
-            raise ValueError("amount_usd must be non-negative")
+        amount_usd = check_amount(amount_usd, name="amount_usd")
 
         limits = self.limits.get(capability, Limits())
-        state = self.system_state()
-        if state["state"] == STATE_FROZEN:
-            return {
-                "granted": False, "reservation_id": None,
-                "reason": "frozen", "remaining_usd": 0.0, "window": "",
-                "grant_id": None,
-            }
 
         with transaction(self.db) as conn:
+            # Authoritative, under the write lock. Only FROZEN denies here, as
+            # before; a THROTTLED state (expired or not) does not, so the
+            # throttle-expiry write in system_state() is not needed.
+            state = conn.execute(
+                "SELECT value FROM system_state WHERE key='state'"
+            ).fetchone()
+            if state is None or state["value"] == STATE_FROZEN:
+                # A missing state row fails closed, as in claim_reservation
+                # and refresh_access_tokens.
+                return {
+                    "granted": False, "reservation_id": None,
+                    "reason": "frozen", "remaining_usd": 0.0, "window": "",
+                    "grant_id": None,
+                }
+
             if token_id is not None:
                 try:
                     identity = self._resolve_reservation_identity(
@@ -1467,12 +1601,12 @@ class AuthStore:
         max_output_tokens: int,
         required_usd: float,
     ) -> dict[str, Any]:
-        if (
-            type(max_output_tokens) is not int
-            or max_output_tokens <= 0
-            or not math.isfinite(required_usd)
-            or required_usd < 0
-        ):
+        if not isinstance(expected_model, str) or not expected_model:
+            return {"ok": False}
+        try:
+            check_count(max_output_tokens, name="max_output_tokens", minimum=1)
+            required_usd = check_amount(required_usd, name="required_usd")
+        except InvalidAuthorityInput:
             return {"ok": False}
 
         with transaction(self.db) as conn:
@@ -1542,9 +1676,13 @@ class AuthStore:
 
         `audit` is called only when spend is actually recorded, not for a
         repeated settlement of the same amount or a refused one.
+
+        `actual_usd` must be a finite non-negative number (zero allowed);
+        otherwise InvalidAuthorityInput is raised before anything is read or
+        written. It is not capped at the reserved amount: real spend that
+        exceeded the reservation is still recorded, as before.
         """
-        if not math.isfinite(actual_usd) or actual_usd < 0:
-            raise ValueError("actual_usd must be non-negative")
+        actual_usd = check_amount(actual_usd, name="actual_usd")
         with transaction(self.db) as conn:
             row = conn.execute(
                 "SELECT * FROM reservations WHERE reservation_id=?", (reservation_id,)
@@ -1638,14 +1776,22 @@ class AuthStore:
 
     def consume_rate(self, *, capability: str, meter: str, cost: float = 1.0) -> dict[str, Any]:
         """Atomically consume from a non-monetary meter (requests, fetches,
-        novel domains, capability requests)."""
+        novel domains, capability requests).
+
+        `cost` must be finite and non-negative: a negative cost used to be
+        inserted as negative usage and so freed rate budget.
+        """
+        cost = check_amount(cost, name="cost")
         limits = self.limits.get(capability, Limits())
         specs = limits.rate_specs(meter)
-        state = self.system_state()
-        if state["state"] == STATE_FROZEN:
-            return {"allowed": False, "reason": "frozen", "meter": meter, "window": ""}
 
         with transaction(self.db) as conn:
+            # Authoritative, under the write lock, as in reserve(). The state
+            # used to be read before BEGIN IMMEDIATE, so a freeze committed in
+            # between still let this consumption through. Only FROZEN denies,
+            # as before; a missing state row fails closed.
+            if self._frozen_under_lock(conn):
+                return {"allowed": False, "reason": "frozen", "meter": meter, "window": ""}
             for window, cap in specs:
                 used = self._settled(conn, capability, meter, window)
                 if used + cost > cap:
@@ -1661,7 +1807,13 @@ class AuthStore:
         return {"allowed": True, "reason": "ok", "meter": meter, "window": ""}
 
     def record_meter(self, *, capability: str, meter: str, amount: float = 1.0) -> None:
-        """Record without enforcing (denial counters, observational meters)."""
+        """Record without enforcing (denial counters, observational meters).
+
+        `amount` must be finite and non-negative. Usage rows are summed by
+        every budget and rate check, including the `usd` meter, so a negative
+        amount here would have reduced recorded spend.
+        """
+        amount = check_amount(amount, name="amount")
         with transaction(self.db) as conn:
             conn.execute(
                 "INSERT INTO usage_events (capability, meter, amount, ts) VALUES (?,?,?,?)",
