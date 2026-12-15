@@ -45,8 +45,18 @@ class Role(str, Enum):
     DASH = "dash"
     DELIVERY = "delivery"
     KILLSWITCH = "killswitch"
+    #: Balance & Transactions as a Trusted Log producer. Optional: see
+    #: OPTIONAL_ROLES.
+    BALANCE = "balance"
 
 
+#: Roles that exist only when `service_users` names a user for them
+#: explicitly. They have no default user, so an existing configuration never
+#: gains one (and with it a new log writer) silently. `Config.has_role` tells
+#: whether one is configured; `Config.uid` raises KeyError if it is not.
+OPTIONAL_ROLES: frozenset[Role] = frozenset({Role.BALANCE})
+
+#: Default users of the always-present roles. Optional roles have none.
 DEFAULT_SERVICE_USERS: dict[Role, str] = {
     Role.LOG: "cp-log",
     Role.AUTH: "cp-auth",
@@ -158,6 +168,14 @@ class Config:
     def uids(self, *roles: Role) -> set[int]:
         return {self.service_uids[role] for role in roles}
 
+    def has_role(self, role: Role) -> bool:
+        """False for an optional role that is not configured."""
+        return role in self.service_uids
+
+    def roles_of_uid(self, uid: int) -> list[Role]:
+        """Every configured role this uid belongs to."""
+        return [role for role, value in self.service_uids.items() if value == uid]
+
     @property
     def is_production(self) -> bool:
         return self.mode is Mode.PRODUCTION
@@ -167,6 +185,30 @@ class Config:
         if not isinstance(value, dict):
             raise ConfigError(f"config section '{name}' must be a mapping")
         return value
+
+
+#: Where the Balance -> Trusted Log opt-in lives: `balance.trusted_log_delivery`.
+BALANCE_SECTION = "balance"
+BALANCE_DELIVERY_FLAG = "trusted_log_delivery"
+
+
+def balance_log_delivery_enabled(config: Config) -> bool:
+    """True only when Balance financial events may reach the Trusted Log.
+
+    Both conditions are required: the optional Balance role is configured
+    (`service_users.balance`), and `balance.trusted_log_delivery` is the
+    boolean `true`. A missing section or flag, `false`, a non-boolean value
+    ("true", 1, null) or a `balance` section that is not a mapping all answer
+    False. Never raises: the Trusted Log uses this at its receiving boundary
+    and must fail closed, not crash. The Balance delivery client uses the
+    same predicate (plus stricter, explanatory checks of its own).
+    """
+    if not config.has_role(Role.BALANCE):
+        return False
+    section = config.raw.get(BALANCE_SECTION)
+    if not isinstance(section, dict):
+        return False
+    return section.get(BALANCE_DELIVERY_FLAG) is True
 
 
 
@@ -231,9 +273,21 @@ def load_config(path: str | Path | None = None) -> Config:
     )
 
     user_cfg = raw.get("service_users") or {}
+    if not isinstance(user_cfg, dict):
+        raise ConfigError("config section 'service_users' must be a mapping")
     service_uids: dict[Role, int] = {}
     for role in Role:
-        username = user_cfg.get(role.value, DEFAULT_SERVICE_USERS[role])
+        if role in OPTIONAL_ROLES:
+            if role.value not in user_cfg:
+                continue  # not configured: the role does not exist
+            username = user_cfg[role.value]
+            if not isinstance(username, str) or not username.strip():
+                raise ConfigError(
+                    f"service_users.{role.value} must name a unix user; remove the "
+                    "key to leave the role disabled"
+                )
+        else:
+            username = user_cfg.get(role.value, DEFAULT_SERVICE_USERS[role])
         service_uids[role] = _resolve_uid(role, username, mode)
 
     if mode is Mode.DEVELOPMENT and len(set(service_uids.values())) == 1:

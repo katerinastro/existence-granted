@@ -1,11 +1,14 @@
 # Balance & Transactions (Phase 1: local store)
 
-**Status: Phase 1 store only, awaiting test run and owner
-review (December 15, 2026).** Not integrated with any
-other service. Not production-ready.
+**Status: Phase 1 store, plus opt-in Trusted Log delivery
+(synthetic integration only), awaiting test run and owner
+review (December 15, 2026).** Not integrated with Account
+& Authority or the Gateway. Not production-ready. Not
+deployed.
 
 Code: `control-plane/services/balance_service/`.
-Tests: `tests/test_balance_store.py`.
+Tests: `tests/test_balance_store.py`,
+`tests/test_balance_log_integration.py`.
 
 ## What exists
 
@@ -142,11 +145,123 @@ Each committed operation, and each asset or account
 setup, writes one event into the store's own
 `audit_outbox` table, in the same transaction. Event ids
 are derived from the operation id. The table layout
-matches the Account & Authority outbox, so the same relay
-pattern can be used later.
+matches the Account & Authority outbox.
 
-**These events are not delivered anywhere.** No relay is
-running, and nothing here has reached the Trusted Log.
+### Delivery to the Trusted Log (opt-in)
+
+`delivery.py` sends committed events to the Trusted Log
+after the fact. It uses the same relay as Account &
+Authority (`common/outbox_relay.py`, extracted from the
+Auth outbox without changing its behaviour) and the log's
+existing stable-id receipts. No second delivery protocol
+exists.
+
+- **Post-commit, not a distributed transaction.** The
+  Balance database stays the authoritative monetary
+  store. A log outage, refusal, timeout or lost reply
+  never changes balances, postings, holds or operations;
+  the relay only updates the delivery columns of
+  `audit_outbox` (status, attempts, last error, receipt),
+  in short transactions, never while waiting on the
+  network. Event content stays immutable.
+- **Order and retries.** Events are sent in stream order.
+  A transient failure keeps the event `pending`, retries
+  with backoff and holds back later events. Each pass is
+  bounded (batch size, per-send timeout, flush timeout).
+- **At least once, recorded once.** The log stores each
+  (producer, event id) once and answers a repeat with the
+  original receipt, so a lost reply or a restart re-sends
+  without creating a copy.
+- **Receipts.** An event is marked `delivered` only when
+  the receipt names its event id with a well-formed
+  `seq`, `entry_hash` and `ts`. This checks the receipt,
+  not the log: it does not prove the entry is in an
+  intact chain. Use the log's `verify` for that.
+- **Rejected.** A permanent refusal (for example an
+  `event_id_conflict`) marks the event `rejected`. It is
+  kept, cannot be deleted or edited, is reported, and is
+  skipped. That leaves a gap in the log for that event.
+- **Redaction.** Monetary events hold only identifiers
+  and exact integers, and are never rewritten. If the
+  shared redactor would change any part of one (a
+  reference shaped like a token, a reference named like a
+  secret), delivery rejects it locally without sending
+  it, and the log would refuse it too. Such an event is
+  then not in the Trusted Log at all.
+- **Status.** `BalanceLogDelivery.status()` reports
+  pending, delivered and rejected counts, the oldest
+  pending event (id, type, attempts, last error) and the
+  rejected events. It returns no payloads, amounts,
+  actors, accounts or references, for delivered,
+  rejected and pending events alike (covered by a
+  regression test). It is an in-process call for owner/operator
+  tooling; no RPC verb exposes it yet.
+
+Delivery is off unless configured explicitly:
+
+    service_users:
+      balance: <unix user the Balance process runs as>
+    balance:
+      trusted_log_delivery: true
+
+Without both, `BalanceLogDelivery` refuses to start, and
+events stay `pending` in the Balance database. In
+production it also refuses if the Balance uid is shared
+with any other role, or the process does not run as that
+uid. This is the same rule the Trusted Log applies to
+every writer at startup, so the two cannot disagree.
+The flag must be the boolean `true`; `"true"`, `1`,
+`null` or a missing key count as off. The client
+re-checks it before every delivery pass.
+
+The Trusted Log enforces the same opt-in independently,
+from its own configuration: without both settings it
+refuses every `balance.*` append (`denied`), whatever
+the client does, and the events stay `pending` here.
+
+Optional tuning keys in `balance:` have the same names
+and defaults as the Auth ones: `outbox_batch_size` (50),
+`outbox_poll_seconds` (1), `outbox_retry_base_seconds`
+(1), `outbox_retry_max_seconds` (300),
+`outbox_flush_timeout_seconds` (2), plus
+`outbox_send_timeout_seconds` (15). Unlike Auth, they
+are checked strictly. The batch size must be an integer
+from 1 to 10,000. Durations must be numbers above 0 and
+at most 86,400 seconds. The retry maximum must not be
+below the retry base. Any other `outbox_*` key counts as
+a typo. A wrong value refuses delivery with a config
+error instead of being converted or clamped. Auth's own
+parsing is unchanged.
+
+The shipped `control_plane.yaml` names no Balance user
+and does not enable delivery.
+
+See [Trusted Log](trusted-log.md) for the Balance
+producer role and who may read monetary records.
+
+### Future production provisioning (not done)
+
+Nothing below has been created or deployed. Before this
+can run in production, operations would need to:
+
+- create a dedicated unix user for the Balance process
+  (for example `cp-balance`), used by no other service,
+  and name it in `service_users.balance` in the protected
+  config for both the Balance process and the Trusted
+  Log;
+- give that user access to the Trusted Log socket
+  (group membership or socket permissions) and to the
+  Balance database only;
+- set `balance.trusted_log_delivery: true` for both the
+  Balance process and the Trusted Log;
+- give the dashboard and Trusted Log their own unix
+  users, shared with no other role: with Balance
+  configured, or once the ledger holds `balance.*`
+  records, the Trusted Log refuses to start in
+  production otherwise;
+- restart the Trusted Log so it learns the new writer.
+  With the user named but unprovisioned, production
+  startup fails closed (as for every other role).
 
 ## Trust model
 
@@ -158,9 +273,13 @@ authorization must come from a future service boundary.
 
 ## Not in this phase
 
-- RPC or network access, deployment, service identities
-- integration with Auth, the Gateway or the Trusted Log
-- event delivery
+- RPC or network access (beyond the opt-in log
+  delivery), deployment, provisioned service users
+- integration with Auth or the Gateway; spend grants
+- an owner-facing status verb for delivery
+- separately authorized Provenance projections of
+  monetary records (Provenance must not get raw log
+  access)
 - external revenue, provider overruns, real settlement
 - paid-service endpoints, orders, fulfilment, Provenance
   queries, real billing
@@ -172,11 +291,12 @@ authorization must come from a future service boundary.
 - **Verified caller identity and authorization** at the
   service boundary (Account & Authority) before any
   method is reachable from outside the store.
-- **Trusted Log delivery.** This needs a relay, a log
-  writer role for this producer, and a reserved `balance.`
-  event namespace in the log. None of these exist, and
-  adding them changes Trusted Log and service
-  configuration.
+- **Trusted Log delivery in production.** The relay, the
+  Balance producer role and the reserved `balance.`
+  namespace exist in code and are tested with synthetic
+  uids only. Production use needs the provisioning above
+  and owner approval. Development mode (one shared uid)
+  shows the plumbing, not producer isolation.
 - **existence-granted issue #13.** No independent
   emergency mechanism covers a whole-database failure.
   For this store, a database that cannot commit refuses
