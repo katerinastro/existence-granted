@@ -187,6 +187,30 @@ class Config:
         return value
 
 
+#: Where the Balance -> Trusted Log opt-in lives: `balance.trusted_log_delivery`.
+BALANCE_SECTION = "balance"
+BALANCE_DELIVERY_FLAG = "trusted_log_delivery"
+
+
+def balance_log_delivery_enabled(config: Config) -> bool:
+    """True only when Balance financial events may reach the Trusted Log.
+
+    Both conditions are required: the optional Balance role is configured
+    (`service_users.balance`), and `balance.trusted_log_delivery` is the
+    boolean `true`. A missing section or flag, `false`, a non-boolean value
+    ("true", 1, null) or a `balance` section that is not a mapping all answer
+    False. Never raises: the Trusted Log uses this at its receiving boundary
+    and must fail closed, not crash. The Balance delivery client uses the
+    same predicate (plus stricter, explanatory checks of its own).
+    """
+    if not config.has_role(Role.BALANCE):
+        return False
+    section = config.raw.get(BALANCE_SECTION)
+    if not isinstance(section, dict):
+        return False
+    return section.get(BALANCE_DELIVERY_FLAG) is True
+
+
 
 def tls_options(config: Config, host: str) -> dict[str, Any]:
     tls = config.section("tls")

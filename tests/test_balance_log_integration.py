@@ -30,7 +30,7 @@ import pytest
 import yaml
 
 from common import config as config_module
-from common.config import ConfigError, Mode, Role, load_config
+from common.config import ConfigError, Mode, Role, balance_log_delivery_enabled, load_config
 from common.dbutil import transaction
 from common.sockrpc import CallContext, RpcClient, RpcError
 from services.auth_service.outbox import OutboxRelay as AuthOutboxRelay
@@ -1170,5 +1170,308 @@ async def test_event_ids_are_scoped_to_the_verified_producer(separated_config):
         )]
         assert producers == ["auth", "balance"]
         assert (await log.verify(ctx(separated_config, Role.DASH), {"from_seq": 1}))["ok"] is True
+    finally:
+        log.db.close()
+
+
+# --------------------------------------------------------------------------
+# Review finding 1: the log itself requires the explicit opt-in
+# (Balance role configured AND balance.trusted_log_delivery is exactly true)
+# --------------------------------------------------------------------------
+
+MISSING = object()
+
+
+def with_balance_section(cfg, section=MISSING, **changes):
+    """`cfg` with its `balance:` section replaced (MISSING removes it)."""
+    raw = {k: v for k, v in cfg.raw.items() if k != "balance"}
+    if section is not MISSING:
+        raw["balance"] = section
+    return dataclasses.replace(cfg, raw=raw, **changes)
+
+
+def production(cfg, uids, *, delivery=MISSING):
+    section = MISSING if delivery is MISSING else {"trusted_log_delivery": delivery}
+    return with_balance_section(cfg, section, mode=Mode.PRODUCTION, service_uids=uids)
+
+
+def ledger_rows(path) -> list[tuple]:
+    conn = sqlite3.connect(str(path))
+    try:
+        return [tuple(r) for r in conn.execute("SELECT * FROM trusted_events ORDER BY seq")]
+    finally:
+        conn.close()
+
+
+SECTIONS_THAT_DO_NOT_ENABLE = [
+    pytest.param(MISSING, id="no-balance-section"),
+    pytest.param({}, id="no-flag"),
+    pytest.param({"trusted_log_delivery": False}, id="false"),
+    pytest.param({"trusted_log_delivery": None}, id="null"),
+    pytest.param({"trusted_log_delivery": "true"}, id="string-true"),
+    pytest.param({"trusted_log_delivery": 1}, id="int-1"),
+    pytest.param({"trusted_log_delivery": "yes"}, id="string-yes"),
+    pytest.param({"trusted_log_delivery": [True]}, id="list"),
+    pytest.param({"trusted_log_delivery": {"enabled": True}}, id="mapping"),
+    pytest.param({"TRUSTED_LOG_DELIVERY": True}, id="wrong-case-key"),
+    pytest.param(["trusted_log_delivery"], id="section-is-list"),
+    pytest.param("trusted_log_delivery: true", id="section-is-string"),
+    pytest.param(True, id="section-is-bool"),
+]
+
+
+@pytest.mark.parametrize("mode", [Mode.DEVELOPMENT, Mode.PRODUCTION])
+@pytest.mark.parametrize("section", SECTIONS_THAT_DO_NOT_ENABLE)
+async def test_log_refuses_financial_appends_unless_explicitly_enabled(
+    config, store, section, mode,
+):
+    """Balance role configured, distinct uids, but the opt-in is missing,
+    false or invalid: the log refuses every monetary append, from every uid
+    (the Balance uid included), and keeps serving everyone else."""
+    cfg = with_balance_section(config, section, mode=mode, service_uids=distinct_uids())
+    assert cfg.has_role(Role.BALANCE)
+    assert not balance_log_delivery_enabled(cfg)
+
+    log = LogService(cfg)  # a bad Balance opt-in does not stop the log
+    try:
+        for role in Role:
+            with pytest.raises(RpcError) as excinfo:
+                await log.append(ctx(cfg, role), monetary_args())
+            assert excinfo.value.code == "denied", role
+        assert trusted_count(log) == 0
+        assert not log_module.financial_appends_enabled(cfg)
+
+        policy = log.build_server().policy
+        assert not policy.allows("append", cfg.uid(Role.BALANCE))
+        assert policy.verb_uids["append"] == cfg.uids(*log_module.WRITER_ROLES)
+
+        await log.append(ctx(cfg, Role.AUTH), {"event_type": "account.created",
+                                               "payload": {"account_id": "acct-1"}})
+        await log.append(ctx(cfg, Role.CAP), {"event_type": "payment.executed", "payload": {}})
+        assert trusted_count(log) == 2
+    finally:
+        log.db.close()
+
+    # The delivery client refuses the same configuration.
+    with pytest.raises(ConfigError):
+        check_delivery_config(cfg, process_uid=cfg.uid(Role.BALANCE))
+    with pytest.raises(ConfigError):
+        BalanceLogDelivery(store, cfg, process_uid=cfg.uid(Role.BALANCE))
+
+
+async def test_flag_without_a_balance_role_authorizes_nothing(config):
+    uids = distinct_uids()
+    del uids[Role.BALANCE]
+    cfg = with_delivery(dataclasses.replace(config, service_uids=uids))
+    assert not balance_log_delivery_enabled(cfg)
+    log = LogService(cfg)
+    try:
+        for uid in (*uids.values(), 29_999):
+            with pytest.raises(RpcError) as excinfo:
+                await log.append(CallContext(uid=uid, gid=None, pid=None), monetary_args())
+            assert excinfo.value.code == "denied"
+        assert trusted_count(log) == 0
+        assert log.build_server().policy.verb_uids["append"] == cfg.uids(*log_module.WRITER_ROLES)
+    finally:
+        log.db.close()
+
+
+async def test_shared_development_uid_needs_the_opt_in_too(config):
+    """Before the fix, the shared development uid matched the Balance uid and
+    could write `balance.*` with no opt-in at all."""
+    assert config.has_role(Role.BALANCE) and "balance" not in config.raw
+    log = LogService(config)
+    try:
+        with pytest.raises(RpcError) as excinfo:
+            await log.append(ctx(config, Role.BALANCE), monetary_args())
+        assert excinfo.value.code == "denied"
+        assert trusted_count(log) == 0
+    finally:
+        log.db.close()
+
+    enabled = with_delivery(config)  # same ledger, opt-in set: now accepted
+    log = LogService(enabled)
+    try:
+        assert (await log.append(ctx(enabled, Role.BALANCE), monetary_args()))["seq"] == 1
+    finally:
+        log.db.close()
+
+
+async def test_log_enforces_its_own_opt_in_whatever_the_client_says(config, store):
+    """Receiving boundary: the Balance side is enabled, the log's own config
+    is not. Nothing is recorded; rows stay pending; the ledger is untouched."""
+    sender = with_delivery(dataclasses.replace(config, service_uids=distinct_uids()))
+    receiver = with_balance_section(sender, {"trusted_log_delivery": False})
+    log = LogService(receiver)
+    try:
+        run_all_operations(store)
+        before, content = ledger_snapshot(store), outbox_content(store)
+        client = DirectLog(log, ctx(receiver, Role.BALANCE))
+        delivery = BalanceLogDelivery(store, sender, log_client=client)
+
+        assert await delivery.deliver_pending() == {"delivered": 0, "rejected": 0, "failed": 1}
+        assert client.calls == 1
+        rows = outbox_rows(store)
+        assert all(r["status"] == "pending" and r["log_seq"] is None for r in rows)
+        assert rows[0]["last_error"].startswith("denied")
+        assert trusted_count(log) == 0
+        assert ledger_snapshot(store) == before
+        assert outbox_content(store) == content
+        assert store.verify()["ok"] is True
+    finally:
+        log.db.close()
+
+
+async def test_delivery_client_rechecks_the_opt_in_before_every_pass(config, store):
+    cfg = with_delivery(dataclasses.replace(config, service_uids=distinct_uids()))
+    run_all_operations(store)
+    client = AlwaysFails(RpcError("unavailable", "synthetic"))
+    delivery = BalanceLogDelivery(store, cfg, log_client=client)
+    before = outbox_rows(store)
+
+    for value in (False, "true", 1, None, MISSING):
+        if value is MISSING:
+            del cfg.raw["balance"]["trusted_log_delivery"]
+        else:
+            cfg.raw["balance"]["trusted_log_delivery"] = value
+        with pytest.raises(ConfigError):
+            await delivery.deliver_pending()
+        with pytest.raises(ConfigError):
+            delivery.start()
+        await delivery.flush()  # never raises; sends nothing
+
+    assert client.calls == 0
+    assert delivery._task is None
+    assert outbox_rows(store) == before  # not even an attempt was recorded
+
+
+# --------------------------------------------------------------------------
+# Review finding 2: raw financial records only through an exclusive
+# reader identity in production
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("delivery", [True, False, MISSING], ids=["on", "off", "absent"])
+@pytest.mark.parametrize(
+    "reader, other",
+    [(Role.LOG, Role.TELEMETRY), (Role.LOG, Role.DELIVERY), (Role.DASH, Role.TELEMETRY)],
+)
+def test_production_log_refuses_a_shared_financial_reader(config, delivery, reader, other):
+    """With a Balance role configured, delivery on or off, a financial
+    reader's uid (the log operator included) must belong to no other role."""
+    uids = distinct_uids()
+    uids[other] = uids[reader]
+    cfg = production(config, uids, delivery=delivery)
+
+    with pytest.raises(ConfigError) as excinfo:
+        log_module.check_financial_reader_separation(cfg)
+    assert f"{reader.value}, {other.value}" in str(excinfo.value) or (
+        f"{other.value}, {reader.value}" in str(excinfo.value)
+    )
+    with pytest.raises(ConfigError):
+        LogService(cfg)
+    assert not config.paths.ledger_db.exists()
+
+
+def test_production_without_balance_or_financial_records_is_unchanged(config):
+    """An existing configuration without Balance keeps starting as before,
+    even with the log user shared with a non-writing role."""
+    uids = distinct_uids()
+    del uids[Role.BALANCE]
+    uids[Role.TELEMETRY] = uids[Role.LOG]
+    cfg = production(config, uids)
+    log_module.check_financial_reader_separation(cfg)
+    log = LogService(cfg)
+    log.db.close()
+
+
+async def test_existing_financial_records_keep_readers_exclusive_after_disabling(config):
+    """Records written while delivery was on still require exclusive reader
+    identities once delivery is off or the Balance user is removed."""
+    uids = distinct_uids()
+    enabled = production(config, uids, delivery=True)
+    log = LogService(enabled)
+    try:
+        await log.append(ctx(enabled, Role.AUTH), {"event_type": "account.created",
+                                                   "payload": {"account_id": "acct-1"}})
+        await log.append(ctx(enabled, Role.BALANCE), monetary_args())
+    finally:
+        log.db.close()
+    history = ledger_rows(config.paths.ledger_db)
+    assert [r[3] for r in history] == ["account.created", "balance.issued"]
+
+    shared = dict(uids)
+    shared[Role.TELEMETRY] = uids[Role.LOG]
+    for delivery in (False, MISSING):  # Balance user still configured
+        with pytest.raises(ConfigError):
+            LogService(production(config, shared, delivery=delivery))
+
+    without_balance = dict(shared)
+    del without_balance[Role.BALANCE]
+    for delivery in (MISSING, False, True):  # Balance user removed
+        with pytest.raises(ConfigError) as excinfo:
+            LogService(production(config, without_balance, delivery=delivery))
+        assert "log, telemetry" in str(excinfo.value)
+
+    dash_shared = {**without_balance, Role.TELEMETRY: uids[Role.TELEMETRY],
+                   Role.DELIVERY: uids[Role.DASH]}
+    with pytest.raises(ConfigError):
+        LogService(production(config, dash_shared))
+
+    assert ledger_rows(config.paths.ledger_db) == history  # nothing rewritten
+
+    # Exclusive identities: starts, keeps the records readable by the
+    # owner only, and accepts no further monetary records.
+    clean = dict(uids)
+    del clean[Role.BALANCE]
+    cfg = production(config, clean)
+    log = LogService(cfg)
+    try:
+        dash = await log.query(ctx(cfg, Role.DASH), {"event_type_prefix": "balance."})
+        assert [r["event_type"] for r in dash] == ["balance.issued"]
+        for role in NON_FINANCIAL_READERS:
+            rows = await log.query(ctx(cfg, role), {})
+            assert [r["event_type"] for r in rows] == ["account.created"], role
+        with pytest.raises(RpcError) as excinfo:
+            await log.append(CallContext(uid=uids[Role.BALANCE], gid=None, pid=None),
+                             monetary_args(event_id="evt_bal_" + "9" * 32))
+        assert excinfo.value.code == "denied"
+    finally:
+        log.db.close()
+
+
+async def test_production_query_refuses_financial_records_to_any_shared_uid(config):
+    """Call-time check, independent of the startup check: even if a reader's
+    uid became shared (startup check bypassed, configuration swapped), that
+    uid gets query results with every `balance.*` event left out."""
+    uids = distinct_uids()
+    cfg = production(config, uids, delivery=True)
+    log = LogService(cfg)
+    try:
+        await log.append(ctx(cfg, Role.AUTH), {"event_type": "account.created",
+                                               "payload": {"account_id": "acct-1"}})
+        await log.append(ctx(cfg, Role.BALANCE), monetary_args())
+
+        for role in Role:
+            rows = await log.query(ctx(cfg, role), {"limit": 1000})
+            assert any(r["event_type"] == "balance.issued" for r in rows) is (
+                role in (Role.DASH, Role.LOG)
+            ), role
+
+        for reader, other in ((Role.LOG, Role.TELEMETRY), (Role.LOG, Role.DASH),
+                              (Role.DASH, Role.DELIVERY), (Role.DASH, Role.BALANCE)):
+            shared = dict(uids)
+            shared[other] = uids[reader]
+            log.config = dataclasses.replace(cfg, service_uids=shared)
+            caller = CallContext(uid=uids[reader], gid=None, pid=None)
+            assert not log._may_read_financial(caller), (reader, other)
+            for args in ({}, {"limit": 1000}, {"event_type": "balance.issued"},
+                         {"event_type_prefix": "balance."}, {"actor": "synthetic-owner"}):
+                rows = await log.query(caller, dict(args))
+                assert not any(r["event_type"].startswith("balance.") for r in rows), args
+            assert {r["event_type"] for r in await log.query(caller, {})} == {"account.created"}
+
+        log.config = cfg
+        assert not log._may_read_financial(CallContext(uid=29_999, gid=None, pid=None))
     finally:
         log.db.close()

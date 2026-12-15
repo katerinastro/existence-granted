@@ -80,7 +80,14 @@ service shares its Unix user with any other service.
 producer role. That role exists only if the config names
 a user for it under `service_users.balance`; there is no
 default user, so an existing configuration gains no new
-writer. Without it, nobody may write `balance.*` events.
+writer. The log accepts `balance.*` events only when that
+role is configured AND `balance.trusted_log_delivery` is
+the boolean `true` in the log's own configuration. If
+either is missing, or the flag is `false` or not a
+boolean (`"true"`, `1`, `null`), or the `balance` section
+is not a mapping, nobody may write `balance.*` events
+(`denied`; the Balance outbox keeps them pending). The
+log still starts and serves every other producer.
 
 The Balance producer has the least rights of any writer:
 
@@ -108,7 +115,16 @@ Who may read monetary records: `query` returns
 `balance.*` events only to the dashboard (owner) and the
 log's own user (operator). For every other caller they
 are left out of every query, including broad and prefix
-queries, as if they did not exist. Receipts of a Balance
+queries, as if they did not exist. In production a
+caller sees them only if its Unix user belongs to exactly
+one configured role and that role is the dashboard or the
+log: a user shared with any other role never reads them.
+The log also refuses to start in production if the
+dashboard or log user is shared with another role,
+whenever the Balance role is configured (delivery on or
+off) or the ledger already holds `balance.*` records, so
+disabling delivery or removing the Balance user later
+does not relax this. Receipts of a Balance
 operation stay with the Balance store. A future
 Provenance service would need its own, separately
 authorized projection, not raw log access.

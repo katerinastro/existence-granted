@@ -56,11 +56,20 @@ forge a grant, a freeze or a credential event; and research.fetch by the fetch
 service, so no other service can manufacture citation evidence.
 
 Monetary records (`balance.*`) are reserved for the optional Balance producer
-role, which exists only when `service_users.balance` is configured; otherwise
-nobody may write them. That producer may call `append` and nothing else, only
-for BALANCE_EVENT_TYPES, only with a stable event id, and only with content
-the redactor leaves unchanged. `query` leaves `balance.*` events out for every
-caller except the dashboard (owner) and the log's own uid (operator).
+role. They are accepted only when that role is configured
+(`service_users.balance`) AND `balance.trusted_log_delivery` is the boolean
+`true` in this service's own configuration; otherwise nobody may write them
+(see common.config.balance_log_delivery_enabled). That producer may call
+`append` and nothing else, only for BALANCE_EVENT_TYPES, only with a stable
+event id, and only with content the redactor leaves unchanged.
+
+`query` leaves `balance.*` events out for every caller except the dashboard
+(owner) and the log's own uid (operator). In production a caller sees them
+only if its uid belongs to exactly one configured role and that role is a
+financial reader: a uid shared with any other role never reads them. At
+startup in production the log also refuses to run if a financial reader's uid
+is shared, whenever the Balance role is configured or the ledger already holds
+`balance.*` records (so disabling delivery later does not relax it).
 """
 
 from __future__ import annotations
@@ -73,7 +82,15 @@ import re
 from datetime import datetime
 from typing import Any
 
-from common.config import Config, ConfigError, Role, get_config
+from common.config import (
+    BALANCE_DELIVERY_FLAG,
+    BALANCE_SECTION,
+    Config,
+    ConfigError,
+    Role,
+    balance_log_delivery_enabled,
+    get_config,
+)
 from common.dbutil import connect, transaction, utc_now
 from common.hashchain import GENESIS_HASH, canonical_json, entry_hash, verify_chain
 from common.redact import default_redactor
@@ -185,8 +202,25 @@ def reserved_role(event_type: str) -> Role | None:
     return None
 
 
+def financial_appends_enabled(config: Config) -> bool:
+    """Whether this log accepts `balance.*` events at all: the Balance role is
+    configured and `balance.trusted_log_delivery` is exactly `true`."""
+    return balance_log_delivery_enabled(config)
+
+
 def _append_roles(config: Config) -> tuple[Role, ...]:
-    """Every role that may call `append` under this configuration."""
+    """Every role that may call `append` under this configuration. The
+    Balance producer is an appender only while financial delivery is
+    explicitly enabled."""
+    if financial_appends_enabled(config):
+        return (*WRITER_ROLES, BALANCE_WRITER_ROLE)
+    return WRITER_ROLES
+
+
+def _producer_roles(config: Config) -> tuple[Role, ...]:
+    """Roles whose uid must be exclusive in production. A configured Balance
+    identity counts even while delivery is disabled: flipping the flag must
+    never be what turns a shared uid into a financial writer."""
     if config.has_role(BALANCE_WRITER_ROLE):
         return (*WRITER_ROLES, BALANCE_WRITER_ROLE)
     return WRITER_ROLES
@@ -194,6 +228,24 @@ def _append_roles(config: Config) -> tuple[Role, ...]:
 
 def is_financial_event_type(event_type: str) -> bool:
     return event_type.startswith(BALANCE_NAMESPACE)
+
+
+def _shared_uids(config: Config, roles: tuple[Role, ...]) -> dict[int, list[str]]:
+    shared: dict[int, list[str]] = {}
+    for role in roles:
+        if not config.has_role(role):
+            continue
+        uid = config.uid(role)
+        holders = sorted(r.value for r in config.roles_of_uid(uid))
+        if len(holders) > 1:
+            shared[uid] = holders
+    return shared
+
+
+def _describe_shared(shared: dict[int, list[str]]) -> str:
+    return "; ".join(
+        f"uid {uid} is shared by {', '.join(roles)}" for uid, roles in sorted(shared.items())
+    )
 
 
 def check_writer_uid_separation(config: Config) -> None:
@@ -211,21 +263,55 @@ def check_writer_uid_separation(config: Config) -> None:
     if not config.is_production:
         return
 
-    shared: dict[int, list[str]] = {}
-    for role in _append_roles(config):
-        uid = config.uid(role)
-        holders = sorted(r.value for r in config.roles_of_uid(uid))
-        if len(holders) > 1:
-            shared[uid] = holders
-
+    shared = _shared_uids(config, _producer_roles(config))
     if shared:
-        detail = "; ".join(
-            f"uid {uid} is shared by {', '.join(roles)}" for uid, roles in sorted(shared.items())
-        )
         raise ConfigError(
             "Refusing to start the trusted log in production: each writing role "
-            f"needs its own unix user. {detail}."
+            f"needs its own unix user. {_describe_shared(shared)}."
         )
+
+
+def check_financial_reader_separation(
+    config: Config, *, financial_records_exist: bool = False
+) -> None:
+    """Refuse to run in production if a financial reader shares its uid.
+
+    Raw `balance.*` records are readable by FINANCIAL_READER_ROLES only
+    (owner dashboard and the log operator). If such a uid also belongs to
+    another role, that other process could read them too. The check applies
+    whenever financial records can exist: the Balance role is configured
+    (delivery enabled or not), or the ledger already holds `balance.*`
+    records (for example after delivery was disabled and the Balance user
+    removed). A configuration without Balance and without financial records
+    is left exactly as before.
+
+    Development mode is exempt (every role is one uid there). `query`
+    additionally refuses raw financial records to any shared uid in
+    production at call time; see LogService._may_read_financial.
+    """
+    if not config.is_production:
+        return
+    if not (config.has_role(BALANCE_WRITER_ROLE) or financial_records_exist):
+        return
+
+    shared = _shared_uids(config, FINANCIAL_READER_ROLES)
+    if shared:
+        raise ConfigError(
+            "Refusing to start the trusted log in production: raw financial "
+            "records may be read only by a financial reader "
+            f"({', '.join(r.value for r in FINANCIAL_READER_ROLES)}) with its own "
+            f"unix user. {_describe_shared(shared)}."
+        )
+
+
+def _ledger_has_financial_records(conn) -> bool:
+    # Range form of "starts with 'balance.'" ('/' follows '.' in ASCII), so
+    # the lookup can use ix_events_type_ts instead of scanning the table.
+    row = conn.execute(
+        "SELECT 1 FROM trusted_events WHERE event_type >= ? AND event_type < ? LIMIT 1",
+        (BALANCE_NAMESPACE, BALANCE_NAMESPACE[:-1] + "/"),
+    ).fetchone()
+    return row is not None
 
 
 def _scrub_identifier(value: str, field: str) -> str:
@@ -343,10 +429,23 @@ class LogService:
         # Before touching the database: a misconfigured production service
         # must not create or open the ledger at all.
         check_writer_uid_separation(config)
+        check_financial_reader_separation(config)
         self.config = config
         self.db = connect(config.paths.ledger_db)
-        self.db.executescript(SCHEMA)
-        self._migrate()
+        try:
+            self.db.executescript(SCHEMA)
+            self._migrate()
+            # Financial records outlive the configuration that allowed them.
+            # With no Balance role configured any more, existing `balance.*`
+            # rows still require exclusive reader identities.
+            if config.is_production and not config.has_role(BALANCE_WRITER_ROLE):
+                check_financial_reader_separation(
+                    config, financial_records_exist=_ledger_has_financial_records(self.db)
+                )
+        except BaseException:
+            self.db.close()
+            raise
+        self._report_financial_delivery_state()
         self._append_lock = asyncio.Lock()
         self._storage: Storage = build_storage(
             config.section("storage"), config.paths.worm_dir
@@ -370,6 +469,30 @@ class LogService:
             if version < 1:
                 conn.execute(EVENT_RECEIPTS_DDL)
                 conn.execute("PRAGMA user_version = 1")
+
+    def _report_financial_delivery_state(self) -> None:
+        """Say why monetary events will be refused, without refusing to start:
+        other producers must keep working when the Balance opt-in is off or
+        malformed."""
+        if not self.config.has_role(BALANCE_WRITER_ROLE) or financial_appends_enabled(self.config):
+            return
+        section = self.config.raw.get(BALANCE_SECTION)
+        flag = section.get(BALANCE_DELIVERY_FLAG) if isinstance(section, dict) else None
+        if section is not None and not isinstance(section, dict):
+            log.warning(
+                "config section '%s' is not a mapping; Balance financial events "
+                "will be refused", BALANCE_SECTION,
+            )
+        elif flag is not None and type(flag) is not bool:
+            log.warning(
+                "%s.%s must be true or false (got %s); Balance financial events "
+                "will be refused", BALANCE_SECTION, BALANCE_DELIVERY_FLAG, type(flag).__name__,
+            )
+        else:
+            log.info(
+                "Balance role configured but %s.%s is not true; Balance financial "
+                "events will be refused", BALANCE_SECTION, BALANCE_DELIVERY_FLAG,
+            )
 
     # -- chain head ------------------------------------------------------
 
@@ -402,6 +525,18 @@ class LogService:
         return self.config.roles_of_uid(ctx.uid) == [BALANCE_WRITER_ROLE]
 
     def _may_read_financial(self, ctx: CallContext) -> bool:
+        """Whether this caller may see raw `balance.*` records.
+
+        In production the uid must pin the caller to exactly one configured
+        role, and that role must be a financial reader. A uid shared with any
+        other role (writer or not) is ambiguous and never qualifies, even if
+        startup checks were bypassed or the ledger gained financial records
+        after startup. Development keeps the plain membership test: there
+        every role is one uid and nothing can be told apart.
+        """
+        if self.config.is_production:
+            roles = self.config.roles_of_uid(ctx.uid)
+            return len(roles) == 1 and roles[0] in FINANCIAL_READER_ROLES
         return ctx.uid in self.config.uids(*FINANCIAL_READER_ROLES)
 
     def _check_financial_append(
@@ -472,6 +607,11 @@ class LogService:
         # may write events in general still cannot write the authority record.
         # It runs before deduplication, so a refused caller never learns
         # whether an event id exists or receives another producer's receipt.
+        if is_financial_event_type(event_type) and not financial_appends_enabled(self.config):
+            # Receiving-boundary opt-in, independent of the delivery client:
+            # without service_users.balance AND balance.trusted_log_delivery
+            # set to exactly `true`, no caller may write monetary records.
+            raise RpcError("denied", "monetary events are not enabled on this log")
         role = reserved_role(event_type)
         if role is not None and (
             not self.config.has_role(role) or ctx.uid != self.config.uid(role)

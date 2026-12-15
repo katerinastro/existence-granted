@@ -210,6 +210,14 @@ production it also refuses if the Balance uid is shared
 with any other role, or the process does not run as that
 uid. This is the same rule the Trusted Log applies to
 every writer at startup, so the two cannot disagree.
+The flag must be the boolean `true`; `"true"`, `1`,
+`null` or a missing key count as off. The client
+re-checks it before every delivery pass.
+
+The Trusted Log enforces the same opt-in independently,
+from its own configuration: without both settings it
+refuses every `balance.*` append (`denied`), whatever
+the client does, and the events stay `pending` here.
 
 Optional tuning keys in `balance:` have the same names
 and defaults as the Auth ones: `outbox_batch_size` (50),
@@ -244,8 +252,13 @@ can run in production, operations would need to:
 - give that user access to the Trusted Log socket
   (group membership or socket permissions) and to the
   Balance database only;
-- set `balance.trusted_log_delivery: true` for the
-  Balance process;
+- set `balance.trusted_log_delivery: true` for both the
+  Balance process and the Trusted Log;
+- give the dashboard and Trusted Log their own unix
+  users, shared with no other role: with Balance
+  configured, or once the ledger holds `balance.*`
+  records, the Trusted Log refuses to start in
+  production otherwise;
 - restart the Trusted Log so it learns the new writer.
   With the user named but unprovisioned, production
   startup fails closed (as for every other role).

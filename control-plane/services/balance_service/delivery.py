@@ -25,6 +25,10 @@ config):
     balance:
       trusted_log_delivery: true
 
+Both conditions are read through common.config.balance_log_delivery_enabled,
+the same predicate the Trusted Log applies to every incoming `balance.*`
+append: a log whose own config lacks either refuses them (`denied`, retried,
+rows stay pending). This client re-checks it before every pass as well.
 `check_delivery_config` refuses to build the delivery otherwise, and in
 production also refuses if the Balance uid is shared with any other role or
 this process is not running as that uid. The production uid rule is the same
@@ -48,7 +52,14 @@ import sqlite3
 from typing import Any
 
 from common.clients import LogClient
-from common.config import Config, ConfigError, Role
+from common.config import (
+    BALANCE_DELIVERY_FLAG,
+    BALANCE_SECTION,
+    Config,
+    ConfigError,
+    Role,
+    balance_log_delivery_enabled,
+)
 from common.outbox_relay import OutboxRelay
 from common.redact import default_redactor
 
@@ -68,8 +79,10 @@ REJECT_UNAPPROVED_TYPE = "unapproved_event_type"
 REJECT_REDACTION = "redaction_would_alter"
 REJECT_UNREADABLE = "unreadable_event"
 
-DELIVERY_SECTION = "balance"
-DELIVERY_FLAG = "trusted_log_delivery"
+#: Same names the Trusted Log reads (common.config), so both sides consult
+#: one setting.
+DELIVERY_SECTION = BALANCE_SECTION
+DELIVERY_FLAG = BALANCE_DELIVERY_FLAG
 
 #: Optional relay tuning keys in the `balance:` section, with their defaults.
 #: Same names and defaults as the Auth relay (auth_service/service.py), plus
@@ -152,6 +165,11 @@ def check_delivery_config(config: Config, *, process_uid: int | None = None) -> 
             "Balance -> Trusted Log delivery needs service_users.balance; "
             "no Balance producer identity is configured"
         )
+    # The predicate the Trusted Log applies at its receiving boundary. The
+    # checks above explain a refusal; this one keeps the two sides from ever
+    # disagreeing about whether delivery is enabled.
+    if not balance_log_delivery_enabled(config):
+        raise ConfigError("Balance -> Trusted Log delivery is not enabled")
 
     uid = config.uid(Role.BALANCE)
     others = sorted(r.value for r in config.roles_of_uid(uid) if r is not Role.BALANCE)
@@ -217,6 +235,7 @@ class BalanceLogDelivery:
         self.producer_uid = check_delivery_config(config, process_uid=process_uid)
         settings = delivery_settings(config)
         self.settings = settings
+        self.config = config
         self.store = store
         self.log_client = log_client or LogClient(
             config.paths.log_socket, producer=BALANCE_PRODUCER_LABEL
@@ -236,15 +255,39 @@ class BalanceLogDelivery:
         )
         self._task: asyncio.Task | None = None
 
+    def _require_enabled(self) -> None:
+        """Re-check the opt-in before every pass, not only at construction.
+        Nothing is sent and no outbox row is touched when it fails."""
+        if not balance_log_delivery_enabled(self.config):
+            raise ConfigError("Balance -> Trusted Log delivery is not enabled")
+
     async def deliver_pending(self, *, limit: int | None = None) -> dict[str, int]:
+        self._require_enabled()
         return await self.relay.deliver_pending(limit=limit)
 
     async def flush(self) -> None:
+        """Post-commit nudge; never raises (see OutboxRelay.flush)."""
+        if not balance_log_delivery_enabled(self.config):
+            log.warning("Balance -> Trusted Log delivery is not enabled; nothing sent")
+            return
         await self.relay.flush()
 
+    async def _run(self) -> None:
+        """Background loop: OutboxRelay.run, with the opt-in re-checked on
+        every pass."""
+        while True:
+            try:
+                await self.deliver_pending()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("balance outbox relay pass failed; retrying later")
+            await asyncio.sleep(self.relay.poll_interval)
+
     def start(self) -> asyncio.Task:
+        self._require_enabled()
         if self._task is None or self._task.done():
-            self._task = asyncio.create_task(self.relay.run())
+            self._task = asyncio.create_task(self._run())
         return self._task
 
     async def stop(self) -> None:
