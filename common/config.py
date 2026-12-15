@@ -45,8 +45,18 @@ class Role(str, Enum):
     DASH = "dash"
     DELIVERY = "delivery"
     KILLSWITCH = "killswitch"
+    #: Balance & Transactions as a Trusted Log producer. Optional: see
+    #: OPTIONAL_ROLES.
+    BALANCE = "balance"
 
 
+#: Roles that exist only when `service_users` names a user for them
+#: explicitly. They have no default user, so an existing configuration never
+#: gains one (and with it a new log writer) silently. `Config.has_role` tells
+#: whether one is configured; `Config.uid` raises KeyError if it is not.
+OPTIONAL_ROLES: frozenset[Role] = frozenset({Role.BALANCE})
+
+#: Default users of the always-present roles. Optional roles have none.
 DEFAULT_SERVICE_USERS: dict[Role, str] = {
     Role.LOG: "cp-log",
     Role.AUTH: "cp-auth",
@@ -158,6 +168,14 @@ class Config:
     def uids(self, *roles: Role) -> set[int]:
         return {self.service_uids[role] for role in roles}
 
+    def has_role(self, role: Role) -> bool:
+        """False for an optional role that is not configured."""
+        return role in self.service_uids
+
+    def roles_of_uid(self, uid: int) -> list[Role]:
+        """Every configured role this uid belongs to."""
+        return [role for role, value in self.service_uids.items() if value == uid]
+
     @property
     def is_production(self) -> bool:
         return self.mode is Mode.PRODUCTION
@@ -231,9 +249,21 @@ def load_config(path: str | Path | None = None) -> Config:
     )
 
     user_cfg = raw.get("service_users") or {}
+    if not isinstance(user_cfg, dict):
+        raise ConfigError("config section 'service_users' must be a mapping")
     service_uids: dict[Role, int] = {}
     for role in Role:
-        username = user_cfg.get(role.value, DEFAULT_SERVICE_USERS[role])
+        if role in OPTIONAL_ROLES:
+            if role.value not in user_cfg:
+                continue  # not configured: the role does not exist
+            username = user_cfg[role.value]
+            if not isinstance(username, str) or not username.strip():
+                raise ConfigError(
+                    f"service_users.{role.value} must name a unix user; remove the "
+                    "key to leave the role disabled"
+                )
+        else:
+            username = user_cfg.get(role.value, DEFAULT_SERVICE_USERS[role])
         service_uids[role] = _resolve_uid(role, username, mode)
 
     if mode is Mode.DEVELOPMENT and len(set(service_uids.values())) == 1:

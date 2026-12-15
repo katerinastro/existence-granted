@@ -1,0 +1,198 @@
+"""Balance & Transactions -> Trusted Log delivery (post-commit, opt-in).
+
+The Balance database stays the only authoritative monetary store. Each
+committed operation already wrote its event into the store's own
+`audit_outbox`, in the operation's transaction (see outbox.py). This module
+sends those committed rows to the Trusted Log afterwards, using the same relay
+as Account & Authority (common/outbox_relay.py) and the log's existing
+stable-id receipts. It is not a distributed transaction:
+
+* A log outage, refusal or lost response never touches balances, postings,
+  holds or operations. The relay updates only the delivery columns of
+  `audit_outbox` (status, attempts, errors, receipt), in short transactions,
+  and never while awaiting the network.
+* Delivery is at least once; the log records each (producer, event_id) once
+  and answers a repeat with the original receipt.
+* A row is marked delivered only on a receipt naming its event id with a
+  well-formed seq, entry hash and time. That is a check of the receipt, not
+  proof that the log's chain is intact: use the log's `verify` for that.
+
+Enabling it needs explicit configuration (nothing changes for an existing
+config):
+
+    service_users:
+      balance: <unix user the Balance process runs as>
+    balance:
+      trusted_log_delivery: true
+
+`check_delivery_config` refuses to build the delivery otherwise, and in
+production also refuses if the Balance uid is shared with any other role or
+this process is not running as that uid. In development every role is the
+same uid; that mode shows the plumbing, not producer isolation.
+
+No RPC verb is added. `BalanceLogDelivery.status()` is an in-process report
+(counts, head of line, rejected rows; no payloads) for owner/operator tooling.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import sqlite3
+from typing import Any
+
+from common.clients import LogClient
+from common.config import Config, ConfigError, Role
+from common.outbox_relay import OutboxRelay
+from common.redact import default_redactor
+
+from .store import EVENT_TYPES, SETUP_EVENT_TYPES, BalanceStore
+
+log = logging.getLogger(__name__)
+
+#: Label sent with each append. Informational only: the log derives the
+#: producer from the caller's uid ("balance" with a dedicated uid).
+BALANCE_PRODUCER_LABEL = "balance_service"
+
+#: Every event type the store writes; the only ones this delivery will send.
+DELIVERABLE_EVENT_TYPES: frozenset[str] = frozenset(EVENT_TYPES.values()) | SETUP_EVENT_TYPES
+
+#: Local rejection codes (row kept, status `rejected`, never sent).
+REJECT_UNAPPROVED_TYPE = "unapproved_event_type"
+REJECT_REDACTION = "redaction_would_alter"
+REJECT_UNREADABLE = "unreadable_event"
+
+DELIVERY_SECTION = "balance"
+DELIVERY_FLAG = "trusted_log_delivery"
+
+
+def check_delivery_config(config: Config, *, process_uid: int | None = None) -> int:
+    """Return the Balance producer uid, or raise ConfigError.
+
+    Fails closed: delivery must be switched on explicitly, the Balance
+    service user must be configured, and in production that uid must belong
+    to no other role and be the uid this process runs as.
+    """
+    section = config.section(DELIVERY_SECTION)
+    flag = section.get(DELIVERY_FLAG, False)
+    if type(flag) is not bool:
+        raise ConfigError(f"{DELIVERY_SECTION}.{DELIVERY_FLAG} must be true or false")
+    if not flag:
+        raise ConfigError(
+            "Balance -> Trusted Log delivery is not enabled "
+            f"({DELIVERY_SECTION}.{DELIVERY_FLAG} is not true)"
+        )
+    if not config.has_role(Role.BALANCE):
+        raise ConfigError(
+            "Balance -> Trusted Log delivery needs service_users.balance; "
+            "no Balance producer identity is configured"
+        )
+
+    uid = config.uid(Role.BALANCE)
+    others = sorted(r.value for r in config.roles_of_uid(uid) if r is not Role.BALANCE)
+    if config.is_production:
+        if others:
+            raise ConfigError(
+                f"Refusing Balance delivery in production: uid {uid} of the Balance "
+                f"producer is shared with {', '.join(others)}"
+            )
+        running_as = os.geteuid() if process_uid is None else process_uid
+        if running_as != uid:
+            raise ConfigError(
+                "Refusing Balance delivery in production: this process does not "
+                "run as the configured Balance producer user"
+            )
+    elif others:
+        log.warning(
+            "DEVELOPMENT MODE: the Balance producer shares uid %s with %s. The "
+            "log cannot tell them apart; producer isolation is NOT enforced.",
+            uid, ", ".join(others),
+        )
+    return uid
+
+
+def prepare_check(row: sqlite3.Row) -> str | None:
+    """Local check before a row is sent. None to send it; otherwise the row
+    is rejected (kept, reported) without being sent.
+
+    The log refuses a monetary event the redactor would alter, instead of
+    storing a changed amount, account or reference. Checking here first
+    avoids sending such content at all and gives a clear local reason.
+    Event content is immutable, so a failing row can never pass later.
+    """
+    if row["event_type"] not in DELIVERABLE_EVENT_TYPES:
+        return REJECT_UNAPPROVED_TYPE
+    try:
+        payload = json.loads(row["payload"])
+        actor = row["actor"]
+        if not isinstance(payload, dict) or not isinstance(actor, str):
+            return REJECT_UNREADABLE
+        if default_redactor.scrub(payload) != payload:
+            return REJECT_REDACTION
+        if default_redactor.scrub_text(actor) != actor:
+            return REJECT_REDACTION
+    except (TypeError, ValueError, RecursionError):
+        return REJECT_UNREADABLE
+    return None
+
+
+class BalanceLogDelivery:
+    """Relay for the Balance store's committed events. Build only through
+    explicit configuration; see check_delivery_config."""
+
+    def __init__(
+        self,
+        store: BalanceStore,
+        config: Config,
+        *,
+        log_client: Any | None = None,
+        process_uid: int | None = None,
+    ) -> None:
+        self.producer_uid = check_delivery_config(config, process_uid=process_uid)
+        section = config.section(DELIVERY_SECTION)
+        self.store = store
+        self.log_client = log_client or LogClient(
+            config.paths.log_socket, producer=BALANCE_PRODUCER_LABEL
+        )
+        self.relay = OutboxRelay(
+            store.db,
+            self.log_client,
+            batch_size=int(section.get("outbox_batch_size", 50)),
+            poll_interval=float(section.get("outbox_poll_seconds", 1.0)),
+            base_backoff=float(section.get("outbox_retry_base_seconds", 1.0)),
+            max_backoff=float(section.get("outbox_retry_max_seconds", 300.0)),
+            flush_timeout=float(section.get("outbox_flush_timeout_seconds", 2.0)),
+            send_timeout=float(section.get("outbox_send_timeout_seconds", 15.0)),
+            prepare=prepare_check,
+            logger=log,
+            label="balance",
+        )
+        self._task: asyncio.Task | None = None
+
+    async def deliver_pending(self, *, limit: int | None = None) -> dict[str, int]:
+        return await self.relay.deliver_pending(limit=limit)
+
+    async def flush(self) -> None:
+        await self.relay.flush()
+
+    def start(self) -> asyncio.Task:
+        if self._task is None or self._task.done():
+            self._task = asyncio.create_task(self.relay.run())
+        return self._task
+
+    async def stop(self) -> None:
+        task, self._task = self._task, None
+        if task is not None:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+    def status(self, *, rejected_limit: int = 100) -> dict[str, Any]:
+        """Owner/operator report. Counts and identifiers only, no payloads,
+        amounts or actors. `delivered` means a confirming receipt was
+        recorded, not that the log's chain was verified."""
+        return {"producer": Role.BALANCE.value, **self.relay.status(rejected_limit=rejected_limit)}

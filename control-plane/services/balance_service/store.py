@@ -1,7 +1,9 @@
 """Balance & Transactions, Phase 1: local authoritative monetary store.
 
 A standalone SQLite double-entry ledger. No RPC, no network, no live data and
-no integration with Account & Authority, the Gateway or the Trusted Log yet.
+no integration with Account & Authority or the Gateway. Committed events can
+be sent to the Trusted Log afterwards by the opt-in delivery in delivery.py;
+the store itself never waits on, or depends on, the log.
 It is meant to be the only authoritative monetary store in this design; its
 database is a logical, separate file, not a new deployed service.
 
@@ -61,7 +63,8 @@ Refused requests are not recorded and may be retried.
 Events
 ------
 Every committed operation writes one event into the local `audit_outbox` in
-the same transaction. They are NOT delivered anywhere in this phase.
+the same transaction. Delivery to the Trusted Log is separate, post-commit
+and opt-in (delivery.py); a delivery failure never changes ledger state.
 """
 
 from __future__ import annotations

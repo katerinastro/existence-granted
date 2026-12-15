@@ -74,6 +74,45 @@ this to decide:
 In production, the log refuses to start if a writing
 service shares its Unix user with any other service.
 
+### Monetary records (Balance producer)
+
+`balance.*` events are reserved for an optional Balance
+producer role. That role exists only if the config names
+a user for it under `service_users.balance`; there is no
+default user, so an existing configuration gains no new
+writer. Without it, nobody may write `balance.*` events.
+
+The Balance producer has the least rights of any writer:
+
+- it may call `append` and nothing else (no `query`,
+  `verify`, `stats`, claims or citation check);
+- only for the approved monetary types:
+  `balance.asset_defined`, `balance.account_opened`,
+  `balance.issued`, `balance.transferred`,
+  `balance.hold_placed`, `balance.hold_captured`,
+  `balance.hold_voided`, `balance.compensated`. Any other
+  type, including unreserved ones, is refused, and no
+  other type exists in the `balance.` namespace;
+- only with a stable event id;
+- only if the redactor would leave the actor and payload
+  unchanged. Monetary records are refused rather than
+  rewritten, so a stored amount, account or reference is
+  never silently changed.
+
+Its producer is derived from its Unix user like any
+other ("balance"), and its event ids are scoped to it.
+In production the log refuses to start if the Balance
+user is shared with any other role.
+
+Who may read monetary records: `query` returns
+`balance.*` events only to the dashboard (owner) and the
+log's own user (operator). For every other caller they
+are left out of every query, including broad and prefix
+queries, as if they did not exist. Receipts of a Balance
+operation stay with the Balance store. A future
+Provenance service would need its own, separately
+authorized projection, not raw log access.
+
 ### Events with a stable id (deduplication)
 
 A service may send an event with three extra fields:
@@ -182,6 +221,15 @@ What the log does **not** protect against yet:
 - In development mode the producer is
   `unverified:<name>`, so deduplication is scoped to the
   name the service sends, not to a verified identity.
+- Monetary records are kept out of `query` results for
+  other services, but `stats` (dashboard, killswitch)
+  still counts them, and the export copies them in clear
+  text to export storage, which is inside the operator
+  boundary. Anyone who can read `ledger.db` or the export
+  directly can read them.
+- If the log's own user is shared with a non-writing
+  service, that service can read monetary records. In
+  production only writing roles are checked for sharing.
 
 ## Commands
 
@@ -189,9 +237,9 @@ Services call these over the Unix socket.
 
 | Command | What it does | Who may call it |
 |---|---|---|
-| `append` | Add a trusted event, optionally with a stable id | Inference, fetch, capability, package, auth, dashboard, killswitch |
+| `append` | Add a trusted event, optionally with a stable id | Inference, fetch, capability, package, auth, dashboard, killswitch; Balance (if configured, monetary types only) |
 | `append_claim` | Add an agent claim | Inference, capability, fetch |
-| `query` | Read trusted events | All writing services and the log itself |
+| `query` | Read trusted events (`balance.*` only for dashboard and the log itself) | All writing services except Balance, and the log itself |
 | `fetched_urls` | Citation check for one account | Capability, dashboard |
 | `verify` | Check the hash chain | Dashboard |
 | `stats` | Counts and latest hash | Dashboard, killswitch |
@@ -203,7 +251,10 @@ Any other command is refused.
 In development mode every service runs as the same Unix
 user. The log cannot tell services apart, so:
 
-- any service can write any event;
+- any service can write any event (monetary events still
+  need an approved type, a stable id and unchanged
+  redaction);
+- any reader can see monetary records;
 - the producer is recorded as `unverified:<name>`.
 
 A warning is printed at startup. Use development mode
@@ -218,11 +269,14 @@ Database: SQLite (`ledger.db`)
 Source: control-plane/services/log_service/
 
 Shared code: common/hashchain.py, common/redact.py,
-common/clients.py, common/storage.py
+common/clients.py, common/storage.py,
+common/outbox_relay.py (outbox delivery, used by Account
+& Authority and Balance)
 
 Tests: tests/test_log_service.py,
 tests/test_log_auth_integration.py,
-tests/test_audit_outbox.py
+tests/test_audit_outbox.py,
+tests/test_balance_log_integration.py
 
 Run tests:
 
@@ -249,6 +303,15 @@ review):
   tests/test_audit_outbox.py and
   tests/test_log_auth_integration.py. They have not yet
   been run.
+
+Later on December 15, 2026 (not yet run, pending owner
+review):
+
+- Optional Balance producer role, reserved `balance.`
+  namespace and owner/operator-only visibility of
+  monetary records. Synthetic integration tests are in
+  tests/test_balance_log_integration.py. Not deployed; no
+  service user has been created.
 
 ## Limitations
 

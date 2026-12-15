@@ -122,7 +122,10 @@ handled differently when only the event cannot be saved;
 see "When the audit event cannot be written" below.
 
 A relay inside the auth service sends saved events to the
-[Trusted Log](trusted-log.md):
+[Trusted Log](trusted-log.md). Its delivery code now lives
+in `common/outbox_relay.py`, shared with Balance &
+Transactions; Auth's behaviour, settings and status
+report are unchanged:
 
 - Right after each change, and in the background every
   second. The "right after" attempt never waits behind a

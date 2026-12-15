@@ -5,20 +5,23 @@ Each committed monetary operation writes exactly one event row into
 its postings and balance changes. Either all of it commits or none of it does.
 
 The table layout deliberately matches the Account & Authority outbox
-(control-plane/services/auth_service/outbox.py), so a later, separately
-approved integration can deliver these rows with the same relay pattern. That
-module is not imported or modified here: it belongs to Auth, and its
-`enqueue` generates random event ids, whereas monetary events use ids derived
-from the operation id so that the link operation -> event is checkable.
+(control-plane/services/auth_service/outbox.py), so these rows are delivered
+by the same shared relay (common/outbox_relay.py), wired up in delivery.py.
+Auth's `enqueue` is not reused: it generates random event ids, whereas
+monetary events use ids derived from the operation id so that the link
+operation -> event is checkable.
 
-What this phase does NOT do:
+Notes:
 
-* No relay, no network, no Trusted Log writer role. Rows stay `pending`.
-  Nothing here may be described as delivered to, or recorded in, the Trusted
-  Log.
-* No redaction pass. Payloads are built only from validated identifiers,
-  integers and timestamps (no free text), so there is nothing to redact, and
-  scrubbing could silently alter a reference and break linkage.
+* Delivery is opt-in and post-commit (delivery.py). Without it, rows stay
+  `pending`; nothing may then be described as recorded in the Trusted Log.
+  The relay only changes delivery columns (status, attempts, errors,
+  receipt); event content stays immutable.
+* No redaction pass here. Payloads are built only from validated
+  identifiers, integers and timestamps (no free text), so there is nothing to
+  redact, and scrubbing could silently alter a reference and break linkage.
+  Instead, delivery refuses (and keeps, as `rejected`) an event the redactor
+  would change, and so does the Trusted Log.
 """
 
 from __future__ import annotations

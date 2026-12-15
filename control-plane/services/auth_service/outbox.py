@@ -52,19 +52,28 @@ Three different failures, handled differently:
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 import re
 import secrets
 import sqlite3
 from collections.abc import Callable
-from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from common.dbutil import transaction, utc_now
+from common import outbox_relay as _relay
+from common.dbutil import utc_now
+from common.outbox_relay import (  # noqa: F401  (re-exported, unchanged names)
+    ENTRY_HASH_RE,
+    MAX_ERROR_TEXT,
+    MAX_RECEIPT_TS_LEN,
+    PERMANENT_ERRORS,
+    RECEIPT_MALFORMED,
+    RECEIPT_MISMATCH,
+    STATUS_DELIVERED,
+    STATUS_PENDING,
+    STATUS_REJECTED,
+)
 from common.redact import default_redactor
-from common.sockrpc import RpcError
 
 log = logging.getLogger(__name__)
 
@@ -72,37 +81,12 @@ log = logging.getLogger(__name__)
 #: Bump when the meaning or shape of a payload field changes.
 EVENT_SCHEMA_VERSION = 1
 
-STATUS_PENDING = "pending"
-STATUS_DELIVERED = "delivered"
-STATUS_REJECTED = "rejected"
-
 #: Key the Trusted Log uses for the delivery envelope inside a stored payload.
 #: An outbox payload may not use it itself.
 ENVELOPE_KEY = "_event"
 
 #: Same rule as the log service: lowercase dotted names.
 EVENT_TYPE_RE = re.compile(r"^[a-z0-9_]+(?:\.[a-z0-9_]+)*$")
-
-#: Log error codes that will not change on retry. Anything else (unavailable,
-#: timeout, internal_error, denied by a misconfigured uid, ...) is retried
-#: with backoff, and stays visible as pending with its last error.
-PERMANENT_ERRORS = frozenset({
-    "bad_request",
-    "event_id_conflict",
-    "message_too_large",
-    "malformed_request",
-})
-
-MAX_ERROR_TEXT = 500
-
-#: What a valid receipt's entry_hash looks like (hex SHA-256, as the log
-#: computes it in common/hashchain.py).
-ENTRY_HASH_RE = re.compile(r"^[0-9a-f]{64}$")
-MAX_RECEIPT_TS_LEN = 64
-
-#: Relay error codes for receipts that do not confirm the pending event.
-RECEIPT_MALFORMED = "malformed_receipt"
-RECEIPT_MISMATCH = "receipt_mismatch"
 
 _EVENT_SAVEPOINT = "audit_event"
 _GAP_SAVEPOINT = "audit_gap"
@@ -312,12 +296,7 @@ def audit_hook(
     return BoundAuditHook(event_type, actor=actor, payload=payload)
 
 
-def _short_error(exc: BaseException) -> str:
-    if isinstance(exc, RpcError):
-        text = f"{exc.code}: {exc.detail}" if exc.detail else exc.code
-    else:
-        text = f"{type(exc).__name__}: {exc}"
-    return default_redactor.scrub_text(text)[:MAX_ERROR_TEXT]
+_short_error = _relay.short_error
 
 
 def _undo_to(conn: sqlite3.Connection, savepoint: str) -> None:
@@ -441,231 +420,20 @@ def restrictive_audit(
     return gap
 
 
-def _iso(moment: datetime) -> str:
-    return moment.isoformat(timespec="microseconds")
+class OutboxRelay(_relay.OutboxRelay):
+    """The Auth relay: the shared relay (common/outbox_relay.py, extracted
+    unchanged from here), reporting through this module's logger, plus the
+    `audit_gaps` part of the status report.
 
-
-class OutboxRelay:
-    """Sends committed outbox rows to the Trusted Log, in stream order.
-
-    One pass delivers at most `batch_size` rows. Passes are serialised by an
-    asyncio lock, so the background loop and the post-commit flush in request
-    handlers never send concurrently from this process. The database
-    connection is shared with the store; no transaction is held across an
-    await.
-
-    The post-commit `flush` never waits behind a pass that is already
-    running, and gives up after `flush_timeout` seconds: a stalled log must
-    not hold request handlers (the change and its event are already
-    committed either way).
+    One pass delivers at most `batch_size` rows. The post-commit `flush`
+    never waits behind a running pass and gives up after `flush_timeout`
+    seconds: a stalled log must not hold request handlers.
     """
 
-    def __init__(
-        self,
-        db: sqlite3.Connection,
-        log_client: Any,
-        *,
-        batch_size: int = 50,
-        poll_interval: float = 1.0,
-        base_backoff: float = 1.0,
-        max_backoff: float = 300.0,
-        flush_timeout: float = 2.0,
-    ) -> None:
-        self.db = db
-        self.log_client = log_client
-        self.batch_size = max(1, int(batch_size))
-        self.poll_interval = max(0.05, float(poll_interval))
-        self.base_backoff = max(0.0, float(base_backoff))
-        self.max_backoff = max(self.base_backoff, float(max_backoff))
-        self.flush_timeout = max(0.01, float(flush_timeout))
-        self._lock = asyncio.Lock()
-
-    # -- delivery ----------------------------------------------------------
-
-    def _head(self) -> sqlite3.Row | None:
-        return self.db.execute(
-            "SELECT * FROM audit_outbox WHERE status = ? "
-            "ORDER BY stream_seq ASC LIMIT 1",
-            (STATUS_PENDING,),
-        ).fetchone()
-
-    def _backoff(self, attempts: int) -> float:
-        return min(self.max_backoff, self.base_backoff * (2 ** min(attempts - 1, 16)))
-
-    def _mark_delivered(self, row: sqlite3.Row, receipt: dict[str, Any]) -> None:
-        with transaction(self.db) as conn:
-            conn.execute(
-                "UPDATE audit_outbox SET status = ?, delivered_at = ?, "
-                "attempts = attempts + 1, last_attempt_at = ?, last_error = NULL, "
-                "log_seq = ?, log_entry_hash = ?, log_ts = ? "
-                "WHERE stream_seq = ? AND status = ?",
-                (
-                    STATUS_DELIVERED, utc_now(), utc_now(),
-                    receipt["seq"], receipt["entry_hash"], receipt.get("ts"),
-                    row["stream_seq"], STATUS_PENDING,
-                ),
-            )
-
-    def _mark_rejected(self, row: sqlite3.Row, error: str) -> None:
-        with transaction(self.db) as conn:
-            conn.execute(
-                "UPDATE audit_outbox SET status = ?, attempts = attempts + 1, "
-                "last_attempt_at = ?, last_error = ? "
-                "WHERE stream_seq = ? AND status = ?",
-                (STATUS_REJECTED, utc_now(), error, row["stream_seq"], STATUS_PENDING),
-            )
-        log.critical(
-            "AUDIT EVENT REJECTED by trusted log, retained in outbox: "
-            "stream_seq=%s event_id=%s type=%s error=%s",
-            row["stream_seq"], row["event_id"], row["event_type"], error,
-        )
-
-    def _mark_retry(self, row: sqlite3.Row, error: str) -> None:
-        attempts = row["attempts"] + 1
-        now = datetime.now(timezone.utc)
-        retry_at = _iso(now + timedelta(seconds=self._backoff(attempts)))
-        with transaction(self.db) as conn:
-            conn.execute(
-                "UPDATE audit_outbox SET attempts = ?, last_attempt_at = ?, "
-                "last_error = ?, next_attempt_at = ? "
-                "WHERE stream_seq = ? AND status = ?",
-                (attempts, _iso(now), error, retry_at, row["stream_seq"], STATUS_PENDING),
-            )
-        log.error(
-            "TRUSTED LOG DELIVERY FAILED, event kept pending: stream_seq=%s "
-            "event_id=%s type=%s attempt=%d retry_at=%s error=%s",
-            row["stream_seq"], row["event_id"], row["event_type"],
-            attempts, retry_at, error,
-        )
-
-    @staticmethod
-    def _receipt_problem(receipt: Any, row: sqlite3.Row) -> str | None:
-        """None if `receipt` confirms THIS pending row; otherwise an error
-        code. Only a confirming receipt may mark the row delivered.
-
-        The log returns `event_id` for every event sent with one, new or
-        duplicate. A receipt for any other id (or none) proves nothing about
-        this event.
-        """
-        if not isinstance(receipt, dict):
-            return RECEIPT_MALFORMED
-        seq = receipt.get("seq")
-        if type(seq) is not int or seq < 1:
-            return RECEIPT_MALFORMED
-        digest = receipt.get("entry_hash")
-        if not isinstance(digest, str) or not ENTRY_HASH_RE.fullmatch(digest):
-            return RECEIPT_MALFORMED
-        ts = receipt.get("ts")
-        if not isinstance(ts, str) or not 0 < len(ts) <= MAX_RECEIPT_TS_LEN:
-            return RECEIPT_MALFORMED
-        try:
-            datetime.fromisoformat(ts)
-        except ValueError:
-            return RECEIPT_MALFORMED
-        if "duplicate" in receipt and type(receipt["duplicate"]) is not bool:
-            return RECEIPT_MALFORMED
-        if receipt.get("event_id") != row["event_id"]:
-            return RECEIPT_MISMATCH
-        return None
-
-    async def deliver_pending(self, *, limit: int | None = None) -> dict[str, int]:
-        """One bounded pass. Returns counts for this pass."""
-        budget = self.batch_size if limit is None else max(1, int(limit))
-        counts = {"delivered": 0, "rejected": 0, "failed": 0}
-
-        async with self._lock:
-            while counts["delivered"] + counts["rejected"] < budget:
-                row = self._head()
-                if row is None:
-                    break
-                if row["next_attempt_at"] > utc_now():
-                    # Head of line is backing off. Later rows wait behind it,
-                    # which is what keeps the stream in order.
-                    break
-
-                try:
-                    receipt = await self.log_client.deliver(
-                        event_id=row["event_id"],
-                        event_type=row["event_type"],
-                        actor=row["actor"],
-                        payload=json.loads(row["payload"]),
-                        occurred_at=row["occurred_at"],
-                        event_version=row["event_version"],
-                    )
-                except RpcError as exc:
-                    if exc.code in PERMANENT_ERRORS:
-                        self._mark_rejected(row, _short_error(exc))
-                        counts["rejected"] += 1
-                        continue
-                    self._mark_retry(row, _short_error(exc))
-                    counts["failed"] += 1
-                    break
-                except Exception as exc:  # broken pipe, reset, ...: transient
-                    self._mark_retry(row, _short_error(exc))
-                    counts["failed"] += 1
-                    break
-
-                problem = self._receipt_problem(receipt, row)
-                if problem is not None:
-                    # Not proof of delivery. The row stays pending, holds the
-                    # line and is retried; the log stores an id once, so a
-                    # retry cannot create a second copy.
-                    if problem == RECEIPT_MISMATCH:
-                        got = receipt.get("event_id") if isinstance(receipt, dict) else None
-                        log.error(
-                            "TRUSTED LOG RECEIPT MISMATCH: sent event_id=%s, "
-                            "receipt names %r; event kept pending",
-                            row["event_id"],
-                            default_redactor.scrub_text(str(got))[:100],
-                        )
-                    self._mark_retry(row, problem)
-                    counts["failed"] += 1
-                    break
-
-                self._mark_delivered(row, receipt)
-                counts["delivered"] += 1
-
-        return counts
-
-    async def flush(self) -> None:
-        """Post-commit nudge from a request handler. Never raises: the
-        mutation is already committed and its event is durable either way.
-
-        Returns at once if a pass is already running: that pass picks up
-        newly committed rows before it finishes (it re-reads the head after
-        every await), or the background loop does. Otherwise it waits at most
-        `flush_timeout`. Cancelling a pass mid-send is safe: the row is left
-        pending and is re-sent; the log returns the original receipt.
-        """
-        if self._lock.locked():
-            return
-        try:
-            await asyncio.wait_for(self.deliver_pending(), timeout=self.flush_timeout)
-        except asyncio.TimeoutError:
-            log.warning(
-                "audit outbox flush timed out after %.2fs; events remain pending",
-                self.flush_timeout,
-            )
-        except Exception:
-            log.exception("audit outbox flush failed; events remain pending")
-
-    async def run(self) -> None:
-        """Background loop for the service lifecycle. Cancel to stop.
-
-        Cancellation can land after the log committed an append but before the
-        row was marked delivered. The row stays pending and is re-sent on the
-        next pass or the next start; the log returns the original receipt.
-        """
-        while True:
-            try:
-                await self.deliver_pending()
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                log.exception("audit outbox relay pass failed; retrying later")
-            await asyncio.sleep(self.poll_interval)
-
-    # -- reporting ---------------------------------------------------------
+    def __init__(self, db: sqlite3.Connection, log_client: Any, **kwargs: Any) -> None:
+        kwargs.setdefault("logger", log)
+        kwargs.setdefault("label", "audit")
+        super().__init__(db, log_client, **kwargs)
 
     def status(self, *, rejected_limit: int = 100) -> dict[str, Any]:
         """Counts and the rows needing attention. No payloads (or gap
@@ -675,46 +443,16 @@ class OutboxRelay:
         audit event. Those changes are not, and will not be, in the Trusted
         Log through the outbox; `degraded` stays true while any exist.
         """
-        counts = {STATUS_PENDING: 0, STATUS_DELIVERED: 0, STATUS_REJECTED: 0}
-        for row in self.db.execute(
-            "SELECT status, COUNT(*) AS n FROM audit_outbox GROUP BY status"
-        ):
-            counts[row["status"]] = row["n"]
-
-        head = self._head()
-        rejected = self.db.execute(
-            "SELECT stream_seq, event_id, event_type, occurred_at, attempts, "
-            "last_attempt_at, last_error FROM audit_outbox WHERE status = ? "
-            "ORDER BY stream_seq ASC LIMIT ?",
-            (STATUS_REJECTED, max(1, min(int(rejected_limit), 1000))),
-        ).fetchall()
-
+        outbox = self.outbox_status(rejected_limit=rejected_limit)
         gap_count = self.db.execute("SELECT COUNT(*) AS n FROM audit_gaps").fetchone()["n"]
         gaps = self.db.execute(
             "SELECT gap_id, action, event_type, actor, occurred_at, error "
             "FROM audit_gaps ORDER BY gap_id DESC LIMIT ?",
             (max(1, min(int(rejected_limit), 1000)),),
         ).fetchall()
-
         return {
             "degraded": gap_count > 0,
             "audit_gaps": gap_count,
             "audit_gap_events": [dict(row) for row in gaps],
-            "pending": counts[STATUS_PENDING],
-            "delivered": counts[STATUS_DELIVERED],
-            "rejected": counts[STATUS_REJECTED],
-            "oldest_pending": (
-                {
-                    "stream_seq": head["stream_seq"],
-                    "event_id": head["event_id"],
-                    "event_type": head["event_type"],
-                    "occurred_at": head["occurred_at"],
-                    "attempts": head["attempts"],
-                    "next_attempt_at": head["next_attempt_at"],
-                    "last_error": head["last_error"],
-                }
-                if head is not None
-                else None
-            ),
-            "rejected_events": [dict(row) for row in rejected],
+            **outbox,
         }

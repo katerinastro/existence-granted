@@ -54,6 +54,13 @@ Some event types can be written by one service only (see RESERVED_EVENT_TYPES):
 the Account & Authority namespaces by the auth service, so no other service can
 forge a grant, a freeze or a credential event; and research.fetch by the fetch
 service, so no other service can manufacture citation evidence.
+
+Monetary records (`balance.*`) are reserved for the optional Balance producer
+role, which exists only when `service_users.balance` is configured; otherwise
+nobody may write them. That producer may call `append` and nothing else, only
+for BALANCE_EVENT_TYPES, only with a stable event id, and only with content
+the redactor leaves unchanged. `query` leaves `balance.*` events out for every
+caller except the dashboard (owner) and the log's own uid (operator).
 """
 
 from __future__ import annotations
@@ -102,13 +109,43 @@ RESERVED_EVENT_TYPES: dict[str, Role] = {
     "git.commit_trust_revoked": Role.AUTH,
     # Citation evidence: feeds fetch_index, which fetched_urls trusts.
     FETCH_EVENT_TYPE: Role.FETCH,
+    # Monetary records of Balance & Transactions. Reserved whether or not the
+    # Balance producer is configured: without it, nobody may write them.
+    "balance.": Role.BALANCE,
 }
 
 #: Roles allowed to append to the trusted stream. The uid policy in
 #: build_server and the production startup check both use this one list.
+#: The optional Balance producer is handled separately (BALANCE_WRITER_ROLE):
+#: it may append only BALANCE_EVENT_TYPES and has no other verb.
 WRITER_ROLES: tuple[Role, ...] = (
     Role.INFER, Role.FETCH, Role.CAP, Role.PKG, Role.AUTH, Role.DASH, Role.KILLSWITCH,
 )
+
+#: Least-privilege financial producer. Present only when `service_users`
+#: names a user for it (see common.config.OPTIONAL_ROLES).
+BALANCE_WRITER_ROLE = Role.BALANCE
+BALANCE_NAMESPACE = "balance."
+
+#: The only event types the Balance producer may append, and the only types
+#: allowed in the `balance.` namespace at all. Must match the types the
+#: Balance store writes (checked by tests/test_balance_log_integration.py).
+BALANCE_EVENT_TYPES: frozenset[str] = frozenset({
+    "balance.asset_defined",
+    "balance.account_opened",
+    "balance.issued",
+    "balance.transferred",
+    "balance.hold_placed",
+    "balance.hold_captured",
+    "balance.hold_voided",
+    "balance.compensated",
+})
+
+#: Who may read raw financial records (`balance.*` events) through `query`:
+#: the owner boundary (dashboard) and the Trusted Log operator. Every other
+#: reader gets query results with those events left out. The Balance
+#: producer itself has no query access at all.
+FINANCIAL_READER_ROLES: tuple[Role, ...] = (Role.DASH, Role.LOG)
 
 #: Prefix for a producer the peer uid could not pin to a single role. This is
 #: always the case in development, where every role is the current uid.
@@ -148,6 +185,17 @@ def reserved_role(event_type: str) -> Role | None:
     return None
 
 
+def _append_roles(config: Config) -> tuple[Role, ...]:
+    """Every role that may call `append` under this configuration."""
+    if config.has_role(BALANCE_WRITER_ROLE):
+        return (*WRITER_ROLES, BALANCE_WRITER_ROLE)
+    return WRITER_ROLES
+
+
+def is_financial_event_type(event_type: str) -> bool:
+    return event_type.startswith(BALANCE_NAMESPACE)
+
+
 def check_writer_uid_separation(config: Config) -> None:
     """Refuse to run in production if a writing role shares its uid.
 
@@ -164,9 +212,9 @@ def check_writer_uid_separation(config: Config) -> None:
         return
 
     shared: dict[int, list[str]] = {}
-    for role in WRITER_ROLES:
+    for role in _append_roles(config):
         uid = config.uid(role)
-        holders = sorted(r.value for r in Role if config.uid(r) == uid)
+        holders = sorted(r.value for r in config.roles_of_uid(uid))
         if len(holders) > 1:
             shared[uid] = holders
 
@@ -347,6 +395,58 @@ class LogService:
         label = default_redactor.scrub_text(str(claimed or "unknown"))[:MAX_PRODUCER_LABEL]
         return UNVERIFIED_PRODUCER_PREFIX + label
 
+    def _is_balance_producer(self, ctx: CallContext) -> bool:
+        """True only when the kernel uid pins the caller to the Balance role
+        alone. In development (one shared uid) this is never true, so the
+        restriction below cannot be demonstrated there."""
+        return self.config.roles_of_uid(ctx.uid) == [BALANCE_WRITER_ROLE]
+
+    def _may_read_financial(self, ctx: CallContext) -> bool:
+        return ctx.uid in self.config.uids(*FINANCIAL_READER_ROLES)
+
+    def _check_financial_append(
+        self,
+        ctx: CallContext,
+        event_type: str,
+        raw_actor: Any,
+        payload: dict[str, Any],
+        envelope: dict[str, Any] | None,
+    ) -> None:
+        """Extra rules for monetary records, run before deduplication.
+
+        * The Balance producer may append only BALANCE_EVENT_TYPES, so it
+          cannot write general events or pose as another kind of producer.
+        * Only those types exist in the `balance.` namespace.
+        * Monetary records carry a stable id (outbox delivery only).
+        * Their actor and payload must pass redaction unchanged. They hold
+          only identifiers and exact integers; if the redactor would alter
+          any of it (a reference shaped like a token, a sensitive key name),
+          the event is refused instead of being stored with a silently
+          changed amount, account or reference.
+        """
+        balance_caller = self._is_balance_producer(ctx)
+        financial = is_financial_event_type(event_type)
+        if not (balance_caller or financial):
+            return
+        if event_type not in BALANCE_EVENT_TYPES:
+            raise RpcError(
+                "denied",
+                "balance producer may append only approved monetary event types"
+                if balance_caller
+                else "event type is not an approved monetary event type",
+            )
+        if envelope is None:
+            raise RpcError("bad_request", "monetary events require event_id")
+        if not isinstance(raw_actor, str) or not raw_actor:
+            raise RpcError("bad_request", "monetary events require an actor")
+        if default_redactor.scrub_text(raw_actor) != raw_actor:
+            raise RpcError("bad_request", "actor contains secret-like material")
+        if default_redactor.scrub(payload) != payload:
+            raise RpcError(
+                "bad_request",
+                "monetary event would be altered by redaction; refused, not rewritten",
+            )
+
     # -- verbs -----------------------------------------------------------
 
     async def append(self, ctx: CallContext, args: dict[str, Any]) -> dict[str, Any]:
@@ -373,8 +473,13 @@ class LogService:
         # It runs before deduplication, so a refused caller never learns
         # whether an event id exists or receives another producer's receipt.
         role = reserved_role(event_type)
-        if role is not None and ctx.uid != self.config.uid(role):
+        if role is not None and (
+            not self.config.has_role(role) or ctx.uid != self.config.uid(role)
+        ):
+            # An unconfigured optional role (Balance) owns its namespace too:
+            # nobody may write it then. Fail closed.
             raise RpcError("denied", f"event type reserved for {role.value} service")
+        self._check_financial_append(ctx, event_type, args.get("actor"), payload, envelope)
 
         # Redact again here, not only in the client. A caller that forgets (or
         # a compromised one that deliberately skips it) must not be able to
@@ -546,6 +651,12 @@ class LogService:
         if args.get("after_seq"):
             clauses.append("seq > ?")
             params.append(int(args["after_seq"]))
+        if not self._may_read_financial(ctx):
+            # Raw monetary records stay inside the owner / log-operator
+            # boundary. Left out silently, so a filtered query looks the same
+            # as one with no matches.
+            clauses.append("substr(event_type, 1, ?) != ?")
+            params.extend((len(BALANCE_NAMESPACE), BALANCE_NAMESPACE))
 
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         order = "ASC" if args.get("ascending") else "DESC"
@@ -732,10 +843,13 @@ class LogService:
         cfg = self.config
         writers = cfg.uids(*WRITER_ROLES)
         readers = writers | {cfg.uid(Role.LOG)}
+        # The Balance producer, if configured, is added to `append` only. It
+        # gets no query, claim, citation, verify or stats access.
+        appenders = cfg.uids(*_append_roles(cfg))
 
         policy = UidPolicy(
             verb_uids={
-                "append": writers,
+                "append": appenders,
                 "append_claim": cfg.uids(Role.INFER, Role.CAP, Role.FETCH),
                 "query": readers,
                 "fetched_urls": cfg.uids(Role.CAP, Role.DASH),
