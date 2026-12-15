@@ -64,16 +64,23 @@ def transaction(conn: sqlite3.Connection, *, immediate: bool = True) -> Iterator
     raised. Leaving it open would let a later statement on the same
     connection commit half of this one, and the caller would already have
     been told it failed.
+
+    This also holds for BaseException (KeyboardInterrupt, SystemExit, ...)
+    raised by the body or during COMMIT: otherwise the connection would be
+    left inside the transaction, exposing uncommitted writes to later reads
+    on it and refusing the next BEGIN. The original exception is always
+    re-raised. If COMMIT already succeeded, no transaction is open and
+    nothing is rolled back.
     """
     conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
     try:
         yield conn
-    except Exception:
+    except BaseException:
         _rollback_if_open(conn)
         raise
     else:
         try:
             conn.execute("COMMIT")
-        except Exception:
+        except BaseException:
             _rollback_if_open(conn)
             raise

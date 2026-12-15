@@ -133,6 +133,9 @@ EVENT_TYPES = {
     OP_VOID: "balance.hold_voided",
     OP_COMPENSATE: "balance.compensated",
 }
+EVENT_ASSET_DEFINED = "balance.asset_defined"
+EVENT_ACCOUNT_OPENED = "balance.account_opened"
+SETUP_EVENT_TYPES = frozenset({EVENT_ASSET_DEFINED, EVENT_ACCOUNT_OPENED})
 
 ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:\-]{0,127}$")
 ASSET_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,31}$")
@@ -144,6 +147,16 @@ ISSUANCE_PREFIX = "issuance:"
 
 def issuance_account_id(asset_code: str) -> str:
     return f"{ISSUANCE_PREFIX}{asset_code}"
+
+
+def _asset_source_id(asset_code: str) -> str:
+    """Source of the asset-defined event id (see outbox.event_id_for)."""
+    return f"asset:{asset_code}"
+
+
+def _account_source_id(account_id: str) -> str:
+    """Source of the account-opened event id (see outbox.event_id_for)."""
+    return f"account:{account_id}"
 
 
 # --------------------------------------------------------------------------
@@ -515,7 +528,7 @@ class BalanceStore:
             issuance = issuance_account_id(asset_code)
             self._insert_account(conn, issuance, asset_code, KIND_ISSUANCE, "SYSTEM", caller, now)
             outbox.enqueue(
-                conn, "balance.asset_defined", source_id=f"asset:{asset_code}",
+                conn, EVENT_ASSET_DEFINED, source_id=_asset_source_id(asset_code),
                 actor=caller.acting, occurred_at=now,
                 payload={
                     "asset_code": asset_code, "precision": precision,
@@ -560,7 +573,7 @@ class BalanceStore:
                 now = utc_now()
                 self._insert_account(conn, account_id, asset_code, kind, owner_ref, caller, now)
                 outbox.enqueue(
-                    conn, "balance.account_opened", source_id=f"account:{account_id}",
+                    conn, EVENT_ACCOUNT_OPENED, source_id=_account_source_id(account_id),
                     actor=caller.acting, occurred_at=now,
                     payload={
                         "account_id": account_id, "asset_code": asset_code,
@@ -1175,12 +1188,86 @@ class BalanceStore:
 
     # -- verification ---------------------------------------------------------
 
+    @staticmethod
+    def _verify_setup_events(
+        assets: dict[str, dict], accounts: dict[str, dict], events: dict[str, dict],
+    ) -> list[str]:
+        """Each asset has exactly its asset-defined event and each explicitly
+        opened (agent/system) account its account-opened event, with the
+        deterministic id, the right type, and a payload, actor and timestamp
+        matching the stored setup row. The issuance contra account is created
+        by define_asset and has no event of its own.
+
+        Only recorded facts are compared. `initiator` is in the payload but
+        not stored in the setup rows, so only its presence and form are
+        checked; its value cannot be confirmed from the database.
+        """
+        problems: list[str] = []
+        # event_id -> (label, event_type, expected payload fields, actor, occurred_at)
+        expected: dict[str, tuple[str, str, dict[str, Any], str, str]] = {}
+        for code, asset in assets.items():
+            expected[outbox.event_id_for(_asset_source_id(code))] = (
+                f"asset {code}", EVENT_ASSET_DEFINED,
+                {
+                    "asset_code": code, "precision": asset["precision"],
+                    "max_supply": asset["max_supply"],
+                    "issuance_account_id": issuance_account_id(code),
+                    "actor": asset["created_by"],
+                },
+                asset["created_by"], asset["created_at"],
+            )
+        for account_id, account in accounts.items():
+            if account["kind"] == KIND_ISSUANCE:
+                continue
+            expected[outbox.event_id_for(_account_source_id(account_id))] = (
+                f"account {account_id}", EVENT_ACCOUNT_OPENED,
+                {
+                    "account_id": account_id, "asset_code": account["asset_code"],
+                    "kind": account["kind"], "owner_ref": account["owner_ref"],
+                    "actor": account["created_by"],
+                },
+                account["created_by"], account["created_at"],
+            )
+
+        for event_id, (label, event_type, fields, actor, occurred_at) in expected.items():
+            event = events.get(event_id)
+            if event is None:
+                problems.append(f"{label}: no setup event")
+                continue
+            try:
+                payload = json.loads(event["payload"])
+            except (TypeError, ValueError):
+                payload = None
+            if (
+                event["event_type"] != event_type
+                or event["actor"] != actor
+                or event["occurred_at"] != occurred_at
+                or not isinstance(payload, dict)
+                or set(payload) != set(fields) | {"initiator"}
+                or any(payload[k] != v or type(payload[k]) is not type(v)
+                       for k, v in fields.items())
+                or not isinstance(payload["initiator"], str)
+                or not ID_RE.fullmatch(payload["initiator"])
+            ):
+                problems.append(f"{label}: setup event does not match")
+
+        for event_id, event in events.items():
+            if event["event_type"] in SETUP_EVENT_TYPES and event_id not in expected:
+                problems.append(f"event {event_id}: no setup record")
+        return problems
+
     def verify(self) -> dict[str, Any]:
         """Recompute everything from the immutable history and compare.
 
         Internal integrity check (no caller scoping). All arithmetic is in
         Python integers, so it cannot overflow the way SQL SUM() over a long
-        history can. Reads one consistent snapshot.
+        history can. Reads one consistent snapshot and writes nothing.
+
+        Setup events (asset defined, account opened) are checked against the
+        assets and accounts rows; see _verify_setup_events. This detects
+        missing, altered and orphan event rows. It is not tamper-proofing: a
+        party with write access to the database file can rewrite setup rows
+        and their events consistently.
         """
         problems: list[str] = []
         with transaction(self.db, immediate=False) as conn:
@@ -1196,7 +1283,9 @@ class BalanceStore:
             holds = {r["hold_id"]: dict(r) for r in conn.execute("SELECT * FROM holds")}
             events = {
                 r["event_id"]: dict(r)
-                for r in conn.execute("SELECT event_id, event_type, payload FROM audit_outbox")
+                for r in conn.execute(
+                    "SELECT event_id, event_type, actor, payload, occurred_at FROM audit_outbox"
+                )
             }
 
         def is_int(v: Any) -> bool:
@@ -1295,6 +1384,12 @@ class BalanceStore:
         for event_id, event in events.items():
             if event["event_type"] in operation_events and event_id not in expected_ids:
                 problems.append(f"event {event_id}: no operation")
+
+        problems.extend(self._verify_setup_events(assets, accounts, events))
+        known_events = operation_events | SETUP_EVENT_TYPES
+        for event_id, event in events.items():
+            if event["event_type"] not in known_events:
+                problems.append(f"event {event_id}: unknown event type")
 
         # Holds: reconstruct held amounts and check lifecycle linkage.
         held_calc = {account_id: 0 for account_id in accounts}

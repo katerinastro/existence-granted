@@ -782,6 +782,177 @@ def test_verify_detects_drift_and_forged_rows(ledger):
     assert any("not conserved" in p for p in problems)
 
 
+# -- setup events -------------------------------------------------------------
+#
+# The store refuses to delete or rewrite outbox rows. To simulate a damaged
+# database, these tests drop those guards in their own disposable synthetic
+# database only. Nothing in the store bypasses them.
+
+
+SETUP_SOURCES = {
+    "asset:SYNTH": "asset SYNTH",
+    "account:wallet-alice": "account wallet-alice",
+    "account:wallet-bob": "account wallet-bob",
+    "account:svc-revenue": "account svc-revenue",
+}
+
+
+def drop_outbox_guards(store: BalanceStore) -> None:
+    """Disposable corruption-test fixture only."""
+    install(
+        store,
+        "DROP TRIGGER audit_outbox_no_delete",
+        "DROP TRIGGER audit_outbox_content_immutable",
+    )
+
+
+def rewrite_setup_event(store: BalanceStore, source: str, *, payload=None, **columns) -> None:
+    drop_outbox_guards(store)
+    event_id = outbox.event_id_for(source)
+    row = store.db.execute(
+        "SELECT payload FROM audit_outbox WHERE event_id = ?", (event_id,)
+    ).fetchone()
+    assert row is not None
+    if payload is not None:
+        new = payload(json.loads(row["payload"]))
+        columns["payload"] = new if isinstance(new, str) else outbox.canonical(new)
+    sets = ", ".join(f"{column} = ?" for column in columns)
+    with transaction(store.db) as conn:
+        cursor = conn.execute(
+            f"UPDATE audit_outbox SET {sets} WHERE event_id = ?", (*columns.values(), event_id)
+        )
+        assert cursor.rowcount == 1
+
+
+def _with(**changes):
+    return lambda p: {**p, **changes}
+
+
+def _without(key):
+    return lambda p: {k: v for k, v in p.items() if k != key}
+
+
+def test_verify_accepts_the_setup_events_of_a_clean_ledger(ledger):
+    _some_history(ledger)
+    report = assert_verified(ledger)
+    event_ids = {r[0] for r in ledger.db.execute("SELECT event_id FROM audit_outbox")}
+    for source in SETUP_SOURCES:
+        assert outbox.event_id_for(source) in event_ids
+    # The issuance contra account comes with its asset; it has no event of its own.
+    assert outbox.event_id_for(f"account:{ISSUANCE}") not in event_ids
+    assert report["events"] == len(SETUP_SOURCES) + report["operations"]
+
+
+@pytest.mark.parametrize("source", sorted(SETUP_SOURCES))
+def test_verify_detects_a_missing_setup_event(ledger, source):
+    _some_history(ledger)
+    assert_verified(ledger)
+    drop_outbox_guards(ledger)
+    with transaction(ledger.db) as conn:
+        conn.execute(
+            "DELETE FROM audit_outbox WHERE event_id = ?", (outbox.event_id_for(source),)
+        )
+    report = ledger.verify()
+    assert not report["ok"]
+    assert report["problems"] == [f"{SETUP_SOURCES[source]}: no setup event"]
+
+
+@pytest.mark.parametrize(
+    "source, change",
+    [
+        ("asset:SYNTH", {"payload": _with(precision=2)}),
+        ("asset:SYNTH", {"payload": _with(precision=9.0)}),  # right value, wrong type
+        ("asset:SYNTH", {"payload": _with(max_supply=1)}),
+        ("asset:SYNTH", {"payload": _with(issuance_account_id="wallet-bob")}),
+        ("asset:SYNTH", {"payload": _with(asset_code="OTHER")}),
+        ("asset:SYNTH", {"payload": _with(actor="someone-else")}),
+        ("asset:SYNTH", {"payload": _without("initiator")}),
+        ("asset:SYNTH", {"payload": _with(initiator="")}),
+        ("asset:SYNTH", {"event_type": "balance.account_opened"}),
+        ("asset:SYNTH", {"actor": "someone-else"}),
+        ("asset:SYNTH", {"occurred_at": "2000-01-01T00:00:00.000000+00:00"}),
+        ("account:wallet-alice", {"payload": _with(owner_ref="agent-bob")}),
+        ("account:wallet-alice", {"payload": _with(kind="system")}),
+        ("account:wallet-alice", {"payload": _with(asset_code="OTHER")}),
+        ("account:wallet-alice", {"payload": _with(account_id="wallet-bob")}),
+        ("account:wallet-alice", {"payload": _with(extra="field")}),
+        ("account:wallet-alice", {"payload": lambda p: "not json"}),
+        ("account:wallet-alice", {"payload": lambda p: "[]"}),
+        ("account:wallet-alice", {"event_type": "balance.asset_defined"}),
+        ("account:wallet-alice", {"actor": "someone-else"}),
+        ("account:wallet-alice", {"occurred_at": "2000-01-01T00:00:00.000000+00:00"}),
+        ("account:svc-revenue", {"payload": _with(kind="agent")}),
+    ],
+)
+def test_verify_detects_a_mismatched_setup_event(ledger, source, change):
+    _some_history(ledger)
+    rewrite_setup_event(ledger, source, **change)
+    report = ledger.verify()
+    assert not report["ok"]
+    assert report["problems"] == [f"{SETUP_SOURCES[source]}: setup event does not match"]
+
+
+@pytest.mark.parametrize(
+    "event_type, source, payload",
+    [
+        ("balance.asset_defined", "asset:GHOST", {
+            "asset_code": "GHOST", "precision": 9, "max_supply": 10,
+            "issuance_account_id": "issuance:GHOST", "initiator": "synthetic-owner",
+            "actor": "synthetic-owner"}),
+        # A second asset_defined event for an existing asset (other id).
+        ("balance.asset_defined", "asset:SYNTH:again", {
+            "asset_code": "SYNTH", "precision": 9, "max_supply": SQLITE_INT_MAX,
+            "issuance_account_id": ISSUANCE, "initiator": "synthetic-owner",
+            "actor": "synthetic-owner"}),
+        ("balance.account_opened", "account:wallet-ghost", {
+            "account_id": "wallet-ghost", "asset_code": ASSET, "kind": "agent",
+            "owner_ref": "agent-ghost", "initiator": "synthetic-owner",
+            "actor": "synthetic-owner"}),
+        # The issuance account must not have an account_opened event.
+        ("balance.account_opened", f"account:{ISSUANCE}", {
+            "account_id": ISSUANCE, "asset_code": ASSET, "kind": "issuance",
+            "owner_ref": "SYSTEM", "initiator": "synthetic-owner",
+            "actor": "synthetic-owner"}),
+    ],
+)
+def test_verify_detects_an_orphan_setup_event(ledger, event_type, source, payload):
+    _some_history(ledger)
+    with transaction(ledger.db) as conn:  # inserts are not guarded; no bypass needed
+        event_id = outbox.enqueue(
+            conn, event_type, source_id=source, actor="synthetic-owner",
+            payload=payload, occurred_at="2000-01-01T00:00:00.000000+00:00",
+        )
+    report = ledger.verify()
+    assert not report["ok"]
+    assert report["problems"] == [f"event {event_id}: no setup record"]
+
+
+def test_verify_detects_an_event_of_unknown_type(ledger):
+    _some_history(ledger)
+    with transaction(ledger.db) as conn:
+        event_id = outbox.enqueue(
+            conn, "balance.mystery", source_id="mystery", actor="synthetic-owner",
+            payload={}, occurred_at="2000-01-01T00:00:00.000000+00:00",
+        )
+    assert ledger.verify()["problems"] == [f"event {event_id}: unknown event type"]
+
+
+def test_verify_is_read_only(ledger):
+    _some_history(ledger)
+    rewrite_setup_event(ledger, "asset:SYNTH", payload=_with(precision=2))
+
+    def snapshot():
+        return state(ledger), [
+            tuple(r) for r in ledger.db.execute("SELECT * FROM audit_outbox ORDER BY stream_seq")
+        ]
+
+    before, changes = snapshot(), ledger.db.total_changes
+    assert not ledger.verify()["ok"]
+    assert snapshot() == before
+    assert ledger.db.total_changes == changes
+    assert not ledger.db.in_transaction
+
+
 def test_long_history_beyond_int64_turnover_is_verified_exactly(store, db_path):
     setup_ledger(store)
     fund(store, "wallet-alice", SQLITE_INT_MAX, "huge")
@@ -935,6 +1106,126 @@ def test_commit_or_abandoned_transaction_failure_changes_nothing(prepared, op, f
         {"transfer": ALICE, "hold": ALICE, "capture": SERVICE, "void": SERVICE,
          "issue": FUNDER, "compensate": ADMIN}[op], "inj",
     ) == receipt
+
+
+# -- interruptions (BaseException, not Exception) ------------------------------
+
+
+INITIATORS = {"transfer": ALICE, "hold": ALICE, "capture": SERVICE, "void": SERVICE,
+              "issue": FUNDER, "compensate": ADMIN}
+
+
+def assert_retry_commits_once(store: BalanceStore, ctx: dict, op: str, before: dict) -> None:
+    """The connection is usable again and the same request commits exactly once."""
+    receipt = OPERATIONS[op](store, ctx)
+    assert OPERATIONS[op](store, ctx) == receipt
+    assert store.get_receipt(INITIATORS[op], "inj") == receipt
+    after = counts(store)
+    assert after["operations"] == before["counts"]["operations"] + 1
+    assert after["audit_outbox"] == before["counts"]["audit_outbox"] + 1
+    assert_verified(store)
+
+
+@pytest.mark.parametrize("exc", [KeyboardInterrupt, SystemExit])
+@pytest.mark.parametrize("write_event", [False, True])
+@pytest.mark.parametrize("op", sorted(OPERATIONS))
+def test_interrupt_during_monetary_writes_rolls_back(prepared, monkeypatch, op, write_event, exc):
+    store, ctx = prepared
+    before = state(store)
+    real_enqueue = outbox.enqueue
+    seen = {}
+
+    def interrupted_enqueue(conn, *args, **kwargs):
+        if write_event:
+            real_enqueue(conn, *args, **kwargs)
+        # Operation, posting, balance and hold writes are done, not committed.
+        seen["in_transaction"] = conn.in_transaction
+        seen["operations"] = conn.execute("SELECT COUNT(*) FROM operations").fetchone()[0]
+        raise exc("synthetic interruption")
+
+    monkeypatch.setattr(outbox, "enqueue", interrupted_enqueue)
+    with pytest.raises(exc, match="synthetic interruption"):
+        OPERATIONS[op](store, ctx)
+    monkeypatch.undo()
+
+    assert seen == {"in_transaction": True, "operations": before["counts"]["operations"] + 1}
+    assert not store.db.in_transaction
+    # Read on the same connection: no uncommitted debit, hold or event visible.
+    assert state(store) == before
+    assert_verified(store)
+    assert_retry_commits_once(store, ctx, op, before)
+
+
+class InterruptingConnection:
+    """Raises a BaseException on COMMIT: before executing it (the transaction
+    is still open), or after it succeeded (`after_commit`)."""
+
+    def __init__(self, real, exc, *, after_commit: bool = False) -> None:
+        self._real = real
+        self._exc = exc
+        self._after_commit = after_commit
+        self.injected = 0
+        self.pending_operations = None
+
+    def execute(self, sql, *params):
+        if sql.lstrip().upper().startswith("COMMIT"):
+            self.injected += 1
+            if self._after_commit:
+                self._real.execute(sql, *params)
+            else:
+                assert self._real.in_transaction
+                self.pending_operations = self._real.execute(
+                    "SELECT COUNT(*) FROM operations").fetchone()[0]
+            raise self._exc("synthetic interruption")
+        return self._real.execute(sql, *params)
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
+@pytest.mark.parametrize("exc", [KeyboardInterrupt, SystemExit])
+@pytest.mark.parametrize("op", sorted(OPERATIONS))
+def test_interrupt_during_commit_rolls_back(prepared, op, exc):
+    store, ctx = prepared
+    before = state(store)
+    real = store.db
+    interrupting = InterruptingConnection(real, exc)
+    store.db = interrupting
+    try:
+        with pytest.raises(exc, match="synthetic interruption"):
+            OPERATIONS[op](store, ctx)
+    finally:
+        store.db = real
+    assert interrupting.injected == 1
+    assert interrupting.pending_operations == before["counts"]["operations"] + 1
+    assert not real.in_transaction
+    assert state(store) == before
+    assert_verified(store)
+    assert_retry_commits_once(store, ctx, op, before)
+
+
+def test_interrupt_after_commit_keeps_the_committed_operation(prepared):
+    """Not rolled back, not hidden: the interruption propagates and the
+    committed operation is recovered by replay."""
+    store, _ = prepared
+    before = counts(store)
+    real = store.db
+    store.db = InterruptingConnection(real, KeyboardInterrupt, after_commit=True)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            store.transfer(ALICE, "int-lost", from_account_id="wallet-alice",
+                           to_account_id="wallet-bob", amount=2)
+    finally:
+        store.db = real
+    assert not real.in_transaction
+    recovered = store.get_receipt(ALICE, "int-lost")
+    assert store.transfer(ALICE, "int-lost", from_account_id="wallet-alice",
+                          to_account_id="wallet-bob", amount=2) == recovered
+    after = counts(store)
+    assert after["operations"] == before["operations"] + 1
+    assert after["audit_outbox"] == before["audit_outbox"] + 1
+    assert bal(store, "wallet-alice") == (5, 2, 3)
+    assert_verified(store)
 
 
 # --------------------------------------------------------------------------

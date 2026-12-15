@@ -106,6 +106,35 @@ Python integers, and checks:
 - no balance breaks the limits above
 - supply is conserved per asset
 - no operation is compensated beyond its amount
+- each asset has exactly its `balance.asset_defined` event,
+  and each opened agent or system account exactly its
+  `balance.account_opened` event. Both have the expected id,
+  type, actor, timestamp and payload (asset code, precision,
+  max supply, issuance account id; account id, asset, kind,
+  owner), compared against the stored asset or account row.
+  The issuance contra account is created with its asset and
+  has no event of its own. Setup events without a matching
+  row, and events of unknown type, are reported.
+
+The payload's `initiator` is not stored in the setup rows,
+so only its presence and form are checked, not its value.
+
+`verify()` only reads one consistent snapshot. It finds
+missing, changed or extra rows. It is not tamper-proofing:
+anyone with write access to the database file can rewrite
+history and events consistently, and it does not protect
+against real disk failures.
+
+### Interrupted transactions
+
+The shared transaction helper (`common/dbutil.py`) rolls
+back an open transaction on any exception, including
+`KeyboardInterrupt` and `SystemExit` raised during the
+writes or during COMMIT, and then re-raises the original
+exception. The connection is usable again and nothing is
+partly written. If COMMIT already succeeded, nothing is
+rolled back; the caller recovers the result by replaying
+the request.
 
 ### Local event records
 
@@ -163,3 +192,8 @@ authorization must come from a future service boundary.
 - Hold expiry and cleanup of abandoned holds.
 - Real-disk, I/O and corruption failures. Failures are
   only simulated, with triggers and a wrapped connection.
+  Interruptions are simulated by raising `KeyboardInterrupt`
+  or `SystemExit` in-process; a killed process or power loss
+  is left to SQLite's own journal recovery and is not tested
+  here. Damaged setup events are simulated by dropping the
+  outbox guards in disposable test databases only.
