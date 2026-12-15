@@ -28,6 +28,7 @@ from typing import Any
 
 from common.dbutil import connect, transaction, utc_now
 from .accounts import SCHEMA_STATEMENTS, validate_credential_binding
+from .outbox import OUTBOX_SCHEMA_STATEMENTS, AuditHook
 from contextlib import nullcontext
 
 log = logging.getLogger(__name__)
@@ -249,7 +250,7 @@ class AuthStore:
         with transaction(self.db) as conn:
             version = conn.execute("PRAGMA user_version").fetchone()[0]
 
-            if version not in (0, 1, 2, 3, 4, 5):
+            if version not in (0, 1, 2, 3, 4, 5, 6):
                 raise RuntimeError(
                     f"Unsupported auth database schema version: {version}"
                 )
@@ -317,9 +318,13 @@ class AuthStore:
                 )
                 conn.execute("PRAGMA user_version = 5")
 
-
-
-
+            if version < 6:
+                # Transactional outbox for audit events. Bumping the version
+                # also makes older code, which would mutate without writing
+                # events, refuse to open this database.
+                for statement in OUTBOX_SCHEMA_STATEMENTS:
+                    conn.execute(statement)
+                conn.execute("PRAGMA user_version = 6")
 
         with transaction(self.db) as conn:
             columns = {
@@ -384,7 +389,15 @@ class AuthStore:
 
         return {"state": state, "reason": reason, "until": None}
 
-    def freeze(self, reason: str, *, actor: str) -> dict[str, Any]:
+    # Every mutating method below takes an optional `audit` hook. When given,
+    # it is called inside the method's own transaction, on the same
+    # connection, after the change and before COMMIT: the audit event and the
+    # change commit together or not at all. The result passed to the hook
+    # never contains an issued secret.
+
+    def freeze(
+        self, reason: str, *, actor: str, audit: AuditHook | None = None
+    ) -> dict[str, Any]:
         """Stop the agent. Works by revoking capability, not by asking it to halt."""
         now = utc_now()
         with transaction(self.db) as conn:
@@ -401,19 +414,29 @@ class AuthStore:
                 "WHERE revoked_at IS NULL",
                 (now, f"freeze: {reason}"),
             ).rowcount
+            result = {"state": STATE_FROZEN, "tokens_revoked": revoked,
+                      "refresh_revoked": revoked_refresh, "reason": reason}
+            if audit is not None:
+                audit(conn, dict(result))
         log.critical("FROZEN by %s: %s (%d tokens, %d refresh creds revoked)",
                      actor, reason, revoked, revoked_refresh)
-        return {"state": STATE_FROZEN, "tokens_revoked": revoked,
-                "refresh_revoked": revoked_refresh, "reason": reason}
+        return result
 
-    def unfreeze(self, *, actor: str, reason: str) -> dict[str, Any]:
+    def unfreeze(
+        self, *, actor: str, reason: str, audit: AuditHook | None = None
+    ) -> dict[str, Any]:
         """OWNER-only, and never automatic. The agent cannot reactivate itself."""
         with transaction(self.db) as conn:
             self._set_state("state", STATE_ACTIVE, f"unfrozen by {actor}: {reason}", conn)
+            if audit is not None:
+                audit(conn, {"state": STATE_ACTIVE})
         log.warning("UNFROZEN by %s: %s", actor, reason)
         return {"state": STATE_ACTIVE}
 
-    def throttle(self, reason: str, *, seconds: int | None = None) -> dict[str, Any]:
+    def throttle(
+        self, reason: str, *, seconds: int | None = None,
+        audit: AuditHook | None = None,
+    ) -> dict[str, Any]:
         """Degrade rather than stop.
 
         Rate anomalies and repeated denials land here rather than in freeze:
@@ -423,14 +446,22 @@ class AuthStore:
         """
         current = self.system_state()
         if current["state"] == STATE_FROZEN:
+            # No change is made. The attempted throttle is still recorded, as
+            # it was before the outbox, so the audit trail shows it.
+            if audit is not None:
+                with transaction(self.db) as conn:
+                    audit(conn, dict(current))
             return current
         duration = seconds or self.throttle_seconds
         until = (datetime.now(timezone.utc) + timedelta(seconds=duration)).isoformat()
+        result = {"state": STATE_THROTTLED, "until": until, "reason": reason}
         with transaction(self.db) as conn:
             self._set_state("state", STATE_THROTTLED, reason, conn)
             self._set_state("throttle_until", until, reason, conn)
+            if audit is not None:
+                audit(conn, dict(result))
         log.warning("THROTTLED until %s: %s", until, reason)
-        return {"state": STATE_THROTTLED, "until": until, "reason": reason}
+        return result
 
     # -- tokens ----------------------------------------------------------
 
@@ -438,7 +469,8 @@ class AuthStore:
         self, *, capability: str, agent_id: str, bound_ip: str | None, ttl_seconds: int | None = None,
         account_id: str | None = None,
         execution_id: str | None = None,
-        conn: sqlite3.Connection | None = None
+        conn: sqlite3.Connection | None = None,
+        audit: AuditHook | None = None,
     ) -> dict[str, Any]:
         if capability not in TOKEN_PREFIXES:
             raise ValueError(f"unknown capability {capability!r}")
@@ -467,6 +499,16 @@ class AuthStore:
                     account_id, execution_id,
                 ),
             )
+            if audit is not None:
+                # The secret is deliberately absent from what the hook sees.
+                audit(conn, {
+                    "token_id": token_id,
+                    "capability": capability,
+                    "expires_at": expires.isoformat(),
+                    "bound_ip": bound_ip,
+                    "account_id": account_id,
+                    "execution_id": execution_id,
+                })
         return {
             "token_id": token_id,
             "token": secret,          # returned exactly once
@@ -520,25 +562,33 @@ class AuthStore:
             "system_state": state["state"],
         }
 
-    def revoke_all_tokens(self, reason: str) -> int:
+    def revoke_all_tokens(self, reason: str, *, audit: AuditHook | None = None) -> int:
         with transaction(self.db) as conn:
-            return conn.execute(
+            count = conn.execute(
                 "UPDATE tokens SET revoked_at=?, revoked_reason=? WHERE revoked_at IS NULL",
                 (utc_now(), reason),
             ).rowcount
+            if audit is not None:
+                audit(conn, {"count": count, "reason": reason})
+            return count
 
-    def revoke_refresh_credential(self, cred_id: str) -> bool:
+    def revoke_refresh_credential(
+        self, cred_id: str, *, audit: AuditHook | None = None
+    ) -> bool:
         with transaction(self.db) as conn:
             result = conn.execute(
                 "UPDATE refresh_credentials SET revoked_at=? "
                 "WHERE cred_id=? AND revoked_at IS NULL",
                 (utc_now(), cred_id),
             )
-
-            return result.rowcount == 1
+            revoked = result.rowcount == 1
+            if audit is not None:
+                audit(conn, {"cred_id": cred_id, "revoked": revoked})
+            return revoked
 
     def revoke_execution_credentials(
-        self, *, execution_id: str, reason: str
+        self, *, execution_id: str, reason: str,
+        audit: AuditHook | None = None,
     ) -> dict[str, int]:
         now = utc_now()
 
@@ -563,6 +613,9 @@ class AuthStore:
                     (now, reason, execution_id),
                 ).rowcount
 
+            if audit is not None:
+                audit(conn, dict(result))
+
             return result
 
     # -- refresh credentials --------------------------------------------
@@ -571,6 +624,7 @@ class AuthStore:
         self, *, agent_id: str, label: str,
         account_id: str | None = None,
         execution_id: str | None = None,
+        audit: AuditHook | None = None,
     ) -> dict[str, Any]:
         secret = f"{REFRESH_PREFIX}_{secrets.token_urlsafe(32)}"
         cred_id = secrets.token_hex(8)
@@ -604,6 +658,14 @@ class AuthStore:
                  now.isoformat(), expires.isoformat(),
                  account_id, execution_id),
             )
+            if audit is not None:
+                # The credential itself is deliberately absent.
+                audit(conn, {
+                    "cred_id": cred_id,
+                    "expires_at": expires.isoformat(),
+                    "account_id": account_id,
+                    "execution_id": execution_id,
+                })
         return {
             "cred_id": cred_id,
             "credential": secret,
@@ -624,7 +686,13 @@ class AuthStore:
         self, *, credential: str,
         capabilities: list[str],
         bound_ip: str,
+        audit: AuditHook | None = None,
     ) -> dict[str, Any]:
+        """Mint access tokens from a refresh credential, atomically.
+
+        `audit`, if given, is called once per issued token inside the same
+        transaction; its result also carries the refresh credential id.
+        """
 
         if not bound_ip:
             raise ValueError("Source IP required")
@@ -659,6 +727,12 @@ class AuthStore:
             )
 
             issued = {}
+            token_audit = None
+            if audit is not None:
+                cred_id = row["cred_id"]
+
+                def token_audit(c, result):
+                    audit(c, {**result, "cred_id": cred_id})
 
             for capability in dict.fromkeys(capabilities):
                 issued[capability] = self.issue_token(
@@ -668,6 +742,7 @@ class AuthStore:
                     account_id=row["account_id"],
                     execution_id=row["execution_id"],
                     conn=conn,
+                    audit=token_audit,
                 )
 
             return issued
@@ -687,6 +762,7 @@ class AuthStore:
         max_invocations: int | None = None,
         expires_in_days: int | None = None,
         delegatable: bool = False,
+        audit: AuditHook | None = None,
     ) -> dict[str, Any]:
         """Create a bounded, expiring grant.
 
@@ -716,6 +792,8 @@ class AuthStore:
                     now.isoformat(), expires, created_by, account_id, int(delegatable),
                 ),
             )
+            if audit is not None:
+                audit(conn, {"grant_id": grant_id, "expires_at": expires})
         return {"grant_id": grant_id, "expires_at": expires}
 
     def delegate_grant(
@@ -723,6 +801,7 @@ class AuthStore:
         recipient_account_id, max_spend_usd=None,
         max_invocations=None, expires_in_days=None,
         delegatable=False, revocable=True,
+        audit: AuditHook | None = None,
     ):
         """Create derived authority without expanding the parent grant."""
         if type(delegatable) is not bool or type(revocable) is not bool:
@@ -829,23 +908,36 @@ class AuthStore:
                 ),
             )
 
-        return {
-            "grant_id": grant_id,
-            "parent_grant_id": parent_grant_id,
-            "account_id": recipient_account_id,
-            "expires_at": expires,
-        }
+            result = {
+                "grant_id": grant_id,
+                "parent_grant_id": parent_grant_id,
+                "account_id": recipient_account_id,
+                "expires_at": expires,
+            }
+            if audit is not None:
+                audit(conn, dict(result))
 
-    def revoke_delegation(self, *, actor_account_id, grant_id):
-        """Only the original delegator can revoke a revocable grant."""
+        return result
+
+    def revoke_delegation(
+        self, *, actor_account_id, grant_id, audit: AuditHook | None = None
+    ):
+        """Only the original delegator can revoke a revocable grant.
+
+        `audit` is called only when a grant was actually revoked; a refused
+        revocation changes nothing and records nothing (as before).
+        """
         with transaction(self.db) as conn:
-            return conn.execute(
+            revoked = conn.execute(
                 "UPDATE grants SET revoked_at=? "
                 "WHERE grant_id=? AND created_by=? "
                 "AND parent_grant_id IS NOT NULL "
                 "AND revocable=1 AND revoked_at IS NULL",
                 (utc_now(), grant_id, actor_account_id),
             ).rowcount == 1
+            if revoked and audit is not None:
+                audit(conn, {"grant_id": grant_id, "ok": True})
+            return revoked
 
     def active_grants(self, capability: str | None = None, *, account_id: str | None = None) -> list[dict[str, Any]]:
         """Active grants, with REAL remaining capacity computed from usage.
@@ -1058,17 +1150,23 @@ class AuthStore:
 
         return None, "grant_exhausted" if exhausted else "no_active_grant"
 
-    def revoke_grant(self, grant_id: str, reason: str) -> bool:
+    def revoke_grant(
+        self, grant_id: str, reason: str, *, audit: AuditHook | None = None
+    ) -> bool:
         with transaction(self.db) as conn:
-            return conn.execute(
+            ok = conn.execute(
                 "UPDATE grants SET revoked_at=? WHERE grant_id=? AND revoked_at IS NULL",
                 (utc_now(), grant_id),
             ).rowcount > 0
+            if audit is not None:
+                audit(conn, {"grant_id": grant_id, "reason": reason, "ok": ok})
+            return ok
 
     # -- trusted commits ---------------------------------------------------
 
     def mark_commit_trusted(
-        self, *, sha: str, ref: str, marked_by: str, note: str = ""
+        self, *, sha: str, ref: str, marked_by: str, note: str = "",
+        audit: AuditHook | None = None,
     ) -> dict[str, Any]:
         """Record that the OWNER reviewed this commit and would restore to it.
 
@@ -1085,17 +1183,24 @@ class AuthStore:
                 "note=excluded.note, revoked_at=NULL",
                 (sha, ref, utc_now(), marked_by, note),
             )
+            if audit is not None:
+                audit(conn, {"sha": sha, "ref": ref, "marked_at": utc_now()})
         return {"sha": sha, "ref": ref, "marked_at": utc_now()}
 
-    def revoke_commit_trust(self, sha: str, reason: str) -> bool:
+    def revoke_commit_trust(
+        self, sha: str, reason: str, *, audit: AuditHook | None = None
+    ) -> bool:
         """Withdraw a trust mark -- used when bisection shows a commit that was
         marked trusted actually post-dates the injection point."""
         with transaction(self.db) as conn:
-            return conn.execute(
+            ok = conn.execute(
                 "UPDATE trusted_commits SET revoked_at=?, "
                 "note=COALESCE(note,'')||' | revoked: '||? WHERE sha=? AND revoked_at IS NULL",
                 (utc_now(), reason, sha),
             ).rowcount > 0
+            if audit is not None:
+                audit(conn, {"sha": sha, "reason": reason, "ok": ok})
+            return ok
 
     def trusted_commits(self, *, before: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
         """Trust marks, newest first.
@@ -1382,9 +1487,14 @@ class AuthStore:
 
     def settle(
         self, reservation_id: str, actual_usd: float,
-        *, expected_model: str | None = None
+        *, expected_model: str | None = None,
+        audit: AuditHook | None = None,
     ) -> dict[str, Any]:
-        """Convert a reservation into real recorded spend."""
+        """Convert a reservation into real recorded spend.
+
+        `audit` is called only when spend is actually recorded, not for a
+        repeated settlement of the same amount or a refused one.
+        """
         if not math.isfinite(actual_usd) or actual_usd < 0:
             raise ValueError("actual_usd must be non-negative")
         with transaction(self.db) as conn:
@@ -1437,6 +1547,13 @@ class AuthStore:
                     row["detail"], row["grant_id"],
                 ),
             )
+            if audit is not None:
+                audit(conn, {
+                    "reservation_id": reservation_id,
+                    "capability": row["capability"],
+                    "settled_usd": actual_usd,
+                    "grant_id": row["grant_id"],
+                })
         return {
             "ok": True, "capability": row["capability"],
             "settled_usd": actual_usd, "grant_id": row["grant_id"],

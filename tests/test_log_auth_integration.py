@@ -206,20 +206,42 @@ async def test_agent_claims_attach_to_registered_accounts_and_stay_separate(
 
 
 async def test_authority_still_works_when_the_log_is_down(stack_config, caplog):
-    """Current behaviour, by design of LogClient: a broken log must not become an
-    outage, so the action succeeds and the failure is logged loudly.
-
-    The event is then missing from the trusted record. Closing that gap is the
-    job of the Transactional Outbox, which is deliberately not implemented yet.
-    """
+    """A broken log must not become an outage: the action still succeeds and
+    the failure is logged loudly. With the outbox the event is no longer lost:
+    it is committed with the action, stays pending, and reaches the log once
+    the log is back."""
     auth_service = AuthService(stack_config)
     auth_server = auth_service.build_server()
     await auth_server.start()
+    auth = RpcClient(stack_config.paths.auth_socket)
+    log_server = None
     try:
-        with caplog.at_level(logging.ERROR, logger="common.clients"):
-            result = await RpcClient(stack_config.paths.auth_socket).call("create_account")
+        with caplog.at_level(logging.ERROR, logger="services.auth_service.outbox"):
+            result = await auth.call("create_account")
+
+        assert result["account_id"]
+        assert "TRUSTED LOG DELIVERY FAILED" in caplog.text
+        assert "type=account.created" in caplog.text
+
+        status = await auth.call("audit_outbox_status")
+        assert status["pending"] == 1 and status["delivered"] == 0
+        assert status["oldest_pending"]["event_type"] == "account.created"
+        assert status["oldest_pending"]["attempts"] == 1
+        assert status["oldest_pending"]["last_error"].startswith("unavailable")
+
+        # The log comes back. The next relay pass after the backoff delivers.
+        log_service = LogService(stack_config)
+        log_server = log_service.build_server()
+        await log_server.start()
+        with transaction(auth_service.store.db) as conn:
+            conn.execute("UPDATE audit_outbox SET next_attempt_at = ''")
+        assert (await auth_service.relay.deliver_pending())["delivered"] == 1
+
+        events = await RpcClient(stack_config.paths.log_socket).call("query")
+        assert [e["event_type"] for e in events] == ["account.created"]
+        assert events[0]["payload"]["account_id"] == result["account_id"]
+        assert (await auth.call("audit_outbox_status"))["pending"] == 0
     finally:
         await auth_server.stop()
-
-    assert result["account_id"]
-    assert "TRUSTED LOG APPEND FAILED type=account.created" in caplog.text
+        if log_server is not None:
+            await log_server.stop()

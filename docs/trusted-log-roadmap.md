@@ -1,43 +1,50 @@
 # Trusted Log Roadmap
 
 This page lists work that has been agreed but not yet
-done. None of it is implemented.
+done, plus follow-ups from finished work.
 
 The current behaviour is described in
 [Trusted Log](trusted-log.md).
 
-## Next: Transactional Outbox
+## Transactional Outbox: implemented for Account & Authority
 
-**Priority: next implementation.**
+**Status: implemented, awaiting test run and owner
+review (December 15, 2026).**
 
-### Problem
+Account & Authority saves each authority event in its own
+database, in the same transaction as the change. A relay
+in the auth service sends saved events to the log and
+retries with increasing delays. The log stores each event
+id once per producer. Events the log refuses stay in the
+auth database and are shown by the owner-only
+`audit_outbox_status` command. Details are in
+[Account & Authority](account-and-authority.md) and
+[Trusted Log](trusted-log.md).
 
-Services send events to the log after they act. If the
-log is unavailable, the action still happens but its
-event is lost. The only trace is an error message in the
-sending service's own output.
+### Follow-ups (not done)
 
-The same happens when the log refuses an event.
-
-### What is needed
-
-- **Durable delivery.** A service saves the event in its
-  own database, in the same transaction as the action.
-  A separate step sends saved events to the log and
-  retries until the log accepts them.
-- **Duplicate prevention.** Each event gets a unique id.
-  The log ignores an event it has already stored, so
-  retries do not create copies.
-- **Visible failure.** Events that cannot be delivered,
-  or that the log refuses, stay recorded and can be
-  seen. They are never silently dropped.
-
-### Done when
-
-- Stopping the log loses no events. They arrive once the
-  log is back.
-- Sending the same event twice stores it once.
-- Tests cover both cases.
+- **Other services.** Only Account & Authority uses the
+  outbox. The fetch, inference, capability and package
+  services still send events directly and lose them if
+  the log is down.
+- **Denial events.** Account & Authority still sends
+  denials (rejected tokens, refused reservations, rate
+  limits) directly. They are lost if the log is down.
+- **Unlogged changes.** Some Account & Authority changes
+  have never been logged: a throttle ending on its own,
+  reservations being made, claimed, released or expired,
+  rate and denial counters, fetch settlements. Deciding
+  which should become events is a separate decision.
+- **Refused events.** There is no command to resend an
+  event the log refused. It stays visible but needs a
+  manual decision.
+- **Outbox size.** Delivered rows are kept forever. A
+  retention rule for delivered rows needs to be agreed.
+- **Receipt check.** Nothing yet compares the
+  `event_receipts` table with the `_event.id` values in
+  the chain to detect deleted or forged receipts.
+- **Alerting.** Pending and refused events are visible on
+  request but do not raise an alert.
 
 ## Verification before export
 
@@ -147,18 +154,23 @@ the sending service cannot prove is refused.
 
 ### Problem
 
-Delegation and revocation through the HTTP endpoints
-(`/authority/delegate` and `/authority/revoke`) are not
-tested together with the Trusted Log. The HTTP test
-client needs a package that is not installed yet.
+Delegation, revocation and token refresh through HTTP
+(`/authority/delegate`, `/authority/revoke`,
+`/token/refresh`) are now tested together with the
+Trusted Log by calling the web application directly in
+the test process. No new package was needed. These tests
+do not open a network connection or use HTTPS, so the
+real listener, TLS and source-address handling are still
+untested end to end.
 
 ### What is needed
 
-Approve the test dependency, then test both endpoints
-and the events they record in the log.
+Approve an HTTP test client (or a test that starts the
+real server), then test the endpoints over a real
+connection.
 
 ### Done when
 
-Tests show that delegation and revocation through HTTP
-record the correct events, with the correct accounts,
-in a chain that verifies.
+Tests over a real connection show that delegation and
+revocation record the correct events, with the correct
+accounts, in a chain that verifies.

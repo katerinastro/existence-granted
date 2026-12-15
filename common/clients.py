@@ -58,6 +58,35 @@ class LogClient:
             log.exception("TRUSTED LOG APPEND FAILED type=%s actor=%s", event_type, actor)
             return None
 
+    async def deliver(
+        self,
+        *,
+        event_id: str,
+        event_type: str,
+        actor: str,
+        payload: dict[str, Any],
+        occurred_at: str,
+        event_version: int,
+    ) -> dict[str, Any]:
+        """Outbox delivery of one event with a stable id.
+
+        Unlike `event`, failures are raised, not swallowed: the caller keeps
+        the event and decides whether to retry. The log stores a given
+        (producer, event_id) once and returns the original receipt if the same
+        event arrives again. The payload was redacted before it was stored in
+        the outbox; the log redacts again on receipt.
+        """
+        return await self._rpc.call(
+            "append",
+            producer=self.producer,
+            event_type=event_type,
+            actor=actor,
+            payload=payload,
+            event_id=event_id,
+            occurred_at=occurred_at,
+            event_version=event_version,
+        )
+
     async def agent_claim(
         self,
         claim_type: str,

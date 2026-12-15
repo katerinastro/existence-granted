@@ -37,6 +37,19 @@ those services. Any number of accounts may be active: events carry account and
 execution ids in their payload, and claims and fetch-index rows carry the
 account they belong to.
 
+Events sent with a stable `event_id` (the auth service's outbox does this) are
+recorded once per (producer, event_id). The duplicate check, the append, the
+hash-chain update and the receipt row share one transaction. Sending the same
+event again returns the original receipt; the same id with different content is
+refused with `event_id_conflict`. The id, the original occurrence time and the
+content version are stored inside the payload under `_event`, so the existing
+chain covers them with no change to the hash format. The `event_receipts`
+lookup table is not itself chained: someone who can write the database can
+delete a receipt (a later retry would then append a second copy, visible in
+the chain with the same `_event.id`) or forge one. Producer and event-type
+checks run before deduplication, so a caller refused for a reserved event type
+learns nothing about existing ids.
+
 Some event types can be written by one service only (see RESERVED_EVENT_TYPES):
 the Account & Authority namespaces by the auth service, so no other service can
 forge a grant, a freeze or a credential event; and research.fetch by the fetch
@@ -46,14 +59,16 @@ service, so no other service can manufacture citation evidence.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import re
+from datetime import datetime
 from typing import Any
 
 from common.config import Config, ConfigError, Role, get_config
 from common.dbutil import connect, transaction, utc_now
-from common.hashchain import GENESIS_HASH, entry_hash, verify_chain
+from common.hashchain import GENESIS_HASH, canonical_json, entry_hash, verify_chain
 from common.redact import default_redactor
 from common.sockrpc import CallContext, RpcError, RpcServer, UidPolicy
 from common.storage import Storage, build_storage
@@ -99,6 +114,31 @@ WRITER_ROLES: tuple[Role, ...] = (
 #: always the case in development, where every role is the current uid.
 UNVERIFIED_PRODUCER_PREFIX = "unverified:"
 MAX_PRODUCER_LABEL = 64
+
+#: Payload key holding the delivery envelope (event id, occurrence time,
+#: content version) of an event sent with a stable id. It sits inside the
+#: payload so the existing hash chain covers it without any change to the
+#: hash format. Callers may not set it themselves.
+ENVELOPE_KEY = "_event"
+
+#: Stable event ids: opaque, short, no whitespace.
+EVENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{7,127}$")
+MAX_EVENT_VERSION = 1000
+MAX_OCCURRED_AT_LEN = 64
+
+#: ledger.db schema version (PRAGMA user_version). 0 is the pre-outbox
+#: layout; 1 adds event_receipts. Existing rows are never rewritten.
+LEDGER_SCHEMA_VERSION = 1
+
+EVENT_RECEIPTS_DDL = """
+CREATE TABLE IF NOT EXISTS event_receipts (
+    producer       TEXT NOT NULL,
+    event_id       TEXT NOT NULL,
+    seq            INTEGER NOT NULL UNIQUE REFERENCES trusted_events(seq),
+    content_digest TEXT NOT NULL,
+    PRIMARY KEY (producer, event_id)
+)
+"""
 
 
 def reserved_role(event_type: str) -> Role | None:
@@ -147,6 +187,49 @@ def _scrub_identifier(value: str, field: str) -> str:
     if default_redactor.scrub_text(value) != value:
         raise RpcError("bad_request", f"{field} contains secret-like material")
     return value
+
+
+def _delivery_envelope(args: dict[str, Any]) -> dict[str, Any] | None:
+    """Validate the optional stable-id fields. All three or none."""
+    event_id = args.get("event_id")
+    occurred_at = args.get("occurred_at")
+    event_version = args.get("event_version")
+
+    if event_id is None:
+        if occurred_at is not None or event_version is not None:
+            raise RpcError("bad_request", "occurred_at and event_version require event_id")
+        return None
+
+    if not isinstance(event_id, str) or not EVENT_ID_RE.fullmatch(event_id):
+        raise RpcError("bad_request", "event_id is malformed")
+    _scrub_identifier(event_id, "event_id")
+
+    if not isinstance(occurred_at, str) or not 0 < len(occurred_at) <= MAX_OCCURRED_AT_LEN:
+        raise RpcError("bad_request", "occurred_at required with event_id")
+    try:
+        datetime.fromisoformat(occurred_at)
+    except ValueError:
+        raise RpcError("bad_request", "occurred_at must be an ISO 8601 time") from None
+
+    if type(event_version) is not int or not 1 <= event_version <= MAX_EVENT_VERSION:
+        raise RpcError("bad_request", "event_version must be a positive integer")
+
+    return {"id": event_id, "occurred_at": occurred_at, "version": event_version}
+
+
+def _content_digest(event_type: str, actor: str, payload: Any, envelope: dict[str, Any]) -> str:
+    """Digest of the canonical event as received (after redaction), excluding
+    log-side values (ts, seq, producer is part of the key instead)."""
+    material = canonical_json(
+        {
+            "event_type": event_type,
+            "actor": actor,
+            "payload": payload,
+            "occurred_at": envelope["occurred_at"],
+            "version": envelope["version"],
+        }
+    )
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
 
 def _bounded_limit(value: Any, default: int, maximum: int) -> int:
@@ -215,6 +298,7 @@ class LogService:
         self.config = config
         self.db = connect(config.paths.ledger_db)
         self.db.executescript(SCHEMA)
+        self._migrate()
         self._append_lock = asyncio.Lock()
         self._storage: Storage = build_storage(
             config.section("storage"), config.paths.worm_dir
@@ -222,6 +306,22 @@ class LogService:
         self._export_interval = int(
             config.section("storage").get("worm_export_interval_seconds", 3600)
         )
+
+    def _migrate(self) -> None:
+        """Bring an existing ledger up to LEDGER_SCHEMA_VERSION.
+
+        Additive only: a pre-outbox ledger gains the receipts table. No
+        existing event, hash or index row is read back or rewritten, so
+        historical hashes and `verify` results are unchanged. A ledger written
+        by newer code is refused rather than guessed at.
+        """
+        with transaction(self.db) as conn:
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            if version > LEDGER_SCHEMA_VERSION or version < 0:
+                raise RuntimeError(f"Unsupported ledger schema version: {version}")
+            if version < 1:
+                conn.execute(EVENT_RECEIPTS_DDL)
+                conn.execute("PRAGMA user_version = 1")
 
     # -- chain head ------------------------------------------------------
 
@@ -264,9 +364,14 @@ class LogService:
         _scrub_identifier(event_type, "event_type")
         if not isinstance(payload, dict):
             raise RpcError("bad_request", "payload must be an object")
+        if ENVELOPE_KEY in payload:
+            raise RpcError("bad_request", f"payload key {ENVELOPE_KEY!r} is reserved")
+        envelope = _delivery_envelope(args)
 
         # The uid check is the kernel's answer, not the caller's: a service that
         # may write events in general still cannot write the authority record.
+        # It runs before deduplication, so a refused caller never learns
+        # whether an event id exists or receives another producer's receipt.
         role = reserved_role(event_type)
         if role is not None and ctx.uid != self.config.uid(role):
             raise RpcError("denied", f"event type reserved for {role.value} service")
@@ -276,14 +381,57 @@ class LogService:
         # write a secret into the permanent record.
         payload = default_redactor.scrub(payload)
 
+        digest = None
+        if envelope is not None:
+            digest = _content_digest(event_type, actor, payload, envelope)
+            payload = {**payload, ENVELOPE_KEY: envelope}
+
         async with self._append_lock:
             # Head and timestamp are read inside the IMMEDIATE transaction, so
             # the chain cannot fork and ts order follows seq order even if a
-            # second writer ever opened this database.
+            # second writer ever opened this database. The duplicate check,
+            # the event, its index rows and its receipt share that transaction.
             with transaction(self.db) as conn:
+                if envelope is not None:
+                    existing = conn.execute(
+                        "SELECT r.seq AS seq, r.content_digest AS content_digest, "
+                        "e.entry_hash AS entry_hash, e.ts AS ts "
+                        "FROM event_receipts r "
+                        "LEFT JOIN trusted_events e ON e.seq = r.seq "
+                        "WHERE r.producer = ? AND r.event_id = ?",
+                        (producer, envelope["id"]),
+                    ).fetchone()
+                    if existing is not None:
+                        if existing["entry_hash"] is None:
+                            log.error(
+                                "receipt for event_id=%s points at missing seq %s",
+                                envelope["id"], existing["seq"],
+                            )
+                            raise RpcError(
+                                "receipt_inconsistent",
+                                "receipt exists but its event is missing",
+                            )
+                        if existing["content_digest"] != digest:
+                            log.warning(
+                                "refused event_id=%s from %s: content differs from "
+                                "the event already recorded at seq %s",
+                                envelope["id"], producer, existing["seq"],
+                            )
+                            raise RpcError(
+                                "event_id_conflict",
+                                "event_id already recorded with different content",
+                            )
+                        return {
+                            "seq": existing["seq"],
+                            "entry_hash": existing["entry_hash"],
+                            "ts": existing["ts"],
+                            "event_id": envelope["id"],
+                            "duplicate": True,
+                        }
+
                 ts = utc_now()
                 prev = self._head_hash(conn)
-                digest = entry_hash(
+                entry_digest = entry_hash(
                     prev_hash=prev,
                     ts=ts,
                     producer=producer,
@@ -302,7 +450,7 @@ class LogService:
                         actor,
                         json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str),
                         prev,
-                        digest,
+                        entry_digest,
                     ),
                 )
                 seq = cursor.lastrowid
@@ -324,7 +472,17 @@ class LogService:
                         ),
                     )
 
-        return {"seq": seq, "entry_hash": digest, "ts": ts}
+                if envelope is not None:
+                    conn.execute(
+                        "INSERT INTO event_receipts (producer, event_id, seq, content_digest) "
+                        "VALUES (?,?,?,?)",
+                        (producer, envelope["id"], seq, digest),
+                    )
+
+        receipt = {"seq": seq, "entry_hash": entry_digest, "ts": ts}
+        if envelope is not None:
+            receipt.update(event_id=envelope["id"], duplicate=False)
+        return receipt
 
     async def append_claim(self, ctx: CallContext, args: dict[str, Any]) -> dict[str, Any]:
         """Record something an agent asserted. Deliberately not hash-chained: this

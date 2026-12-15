@@ -74,6 +74,48 @@ this to decide:
 In production, the log refuses to start if a writing
 service shares its Unix user with any other service.
 
+### Events with a stable id (deduplication)
+
+A service may send an event with three extra fields:
+`event_id`, `occurred_at` and `event_version`. The
+Account & Authority outbox always does.
+
+- The log stores a given event id once per producer. The
+  producer is the one the log works out from the Unix
+  user, not the name in the message.
+- If the same event arrives again, the log stores
+  nothing new and returns the original receipt (`seq`,
+  `entry_hash`, `ts`, with `duplicate: true`).
+- If the same id arrives with different content (event
+  type, actor, payload, occurrence time or version), the
+  log refuses it with `event_id_conflict` and stores
+  nothing.
+- The permission checks (who may write which event type)
+  run first. A refused caller never gets a receipt and
+  learns nothing about existing ids.
+- The duplicate check, the new entry, its hash-chain link
+  and its receipt are saved in one transaction.
+
+The id, the original occurrence time and the version are
+saved inside the payload under `_event`. The hash chain
+therefore covers them, and the hash format is unchanged.
+Callers may not set `_event` themselves.
+
+`ts` is when the log appended the event. `_event.occurred_at`
+is when the sending service made the change. They come
+from different clocks and mean different things.
+
+Events sent without an id are stored exactly as before.
+
+### Schema version
+
+The log database records a schema version. Version 1
+adds the `event_receipts` table. An older database is
+upgraded at startup by adding that table only; no
+existing entry is changed, so existing hashes and
+`verify` results stay the same. A database with a newer
+version than the code knows is refused.
+
 ### Citation check
 
 When an agent cites a web page, a service can ask the
@@ -129,6 +171,17 @@ What the log does **not** protect against yet:
   them.
 - Secret removal catches registered secrets and known
   formats. It cannot catch every possible secret.
+- The `event_receipts` table that makes deduplication
+  work is not part of the hash chain. Someone who can
+  write the database can delete a receipt; a later retry
+  would then store a second copy of the event. Both
+  copies carry the same `_event.id` in the chain, so the
+  duplicate can be found, but nothing looks for it
+  automatically. A forged receipt could make the log
+  return a wrong receipt or refuse a real event.
+- In development mode the producer is
+  `unverified:<name>`, so deduplication is scoped to the
+  name the service sends, not to a verified identity.
 
 ## Commands
 
@@ -136,7 +189,7 @@ Services call these over the Unix socket.
 
 | Command | What it does | Who may call it |
 |---|---|---|
-| `append` | Add a trusted event | Inference, fetch, capability, package, auth, dashboard, killswitch |
+| `append` | Add a trusted event, optionally with a stable id | Inference, fetch, capability, package, auth, dashboard, killswitch |
 | `append_claim` | Add an agent claim | Inference, capability, fetch |
 | `query` | Read trusted events | All writing services and the log itself |
 | `fetched_urls` | Citation check for one account | Capability, dashboard |
@@ -168,7 +221,8 @@ Shared code: common/hashchain.py, common/redact.py,
 common/clients.py, common/storage.py
 
 Tests: tests/test_log_service.py,
-tests/test_log_auth_integration.py
+tests/test_log_auth_integration.py,
+tests/test_audit_outbox.py
 
 Run tests:
 
@@ -184,14 +238,35 @@ As of December 14, 2026:
 - 116 automated tests passed in the full suite.
 - Local service startup verified.
 
+As of December 15, 2026 (pending test run and owner
+review):
+
+- Events with a stable id are deduplicated.
+- Account & Authority sends its authority events through
+  a transactional outbox (see
+  [Account & Authority](account-and-authority.md)).
+- New and updated tests are in
+  tests/test_audit_outbox.py and
+  tests/test_log_auth_integration.py. They have not yet
+  been run.
+
 ## Limitations
 
 - See "What the log does not protect against yet" above.
-- If the log is unavailable, the sending service carries
-  on, and the event is lost.
+- Account & Authority events are no longer lost when the
+  log is unavailable: they wait in the auth database and
+  arrive later. Delivery is at least once; the log
+  records each event once. This is not exactly-once
+  delivery.
+- Other services still send events directly. If the log
+  is unavailable, their events are lost, and so are
+  Account & Authority denial events (rejected tokens,
+  refused reservations and rate limits).
 - Production deployment has not been verified.
-- Delegation and revocation over HTTP are not yet
-  covered by integration tests.
+- Delegation and revocation over HTTP are tested by
+  calling the web application directly in the test
+  process, not through a real network connection or
+  HTTPS.
 
 Planned work is listed in the
 [Trusted Log roadmap](trusted-log-roadmap.md).
