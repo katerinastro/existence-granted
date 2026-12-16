@@ -30,11 +30,13 @@ from fastapi.responses import JSONResponse
 
 from common.clients import LogClient
 from common.config import (
+    BALANCE_METERED_CAPABILITY,
     BALANCE_PURCHASE_CAPABILITY,
     BALANCE_READ_CAPABILITY,
     BALANCE_TRANSFER_CAPABILITY,
     Config,
     Role,
+    balance_account_metered_enabled,
     balance_account_purchases_enabled,
     balance_account_reads_enabled,
     balance_account_transfers_enabled,
@@ -181,10 +183,16 @@ class AuthService:
         # capability, grants and purchase_* verbs. See
         # docs/balance-and-transactions.md, "Fixed-price purchases".
         self.balance_purchases_enabled = False
+        # Metered activity settlement (opt-in, off by default,
+        # `balance.account_metered`): same rules again, with its own
+        # capability, grants and metered_* verbs. See
+        # docs/balance-and-transactions.md, "Metered activity settlement".
+        self.balance_metered_enabled = False
         reads = balance_account_reads_enabled(config)
         transfers = balance_account_transfers_enabled(config)
         purchases = balance_account_purchases_enabled(config)
-        if reads or transfers or purchases:
+        metered = balance_account_metered_enabled(config)
+        if reads or transfers or purchases or metered:
             reader_uid = config.uid(Role.BALANCE)
             shared = sorted(
                 r.value for r in config.roles_of_uid(reader_uid) if r is not Role.BALANCE
@@ -195,6 +203,7 @@ class AuthService:
                     "is shared with %s",
                     " and ".join(n for n, on in (
                         ("reads", reads), ("transfers", transfers), ("purchases", purchases),
+                        ("metered activity", metered),
                     ) if on),
                     reader_uid, ", ".join(shared),
                 )
@@ -209,6 +218,9 @@ class AuthService:
                 if purchases:
                     enabled.add(BALANCE_PURCHASE_CAPABILITY)
                     self.balance_purchases_enabled = True
+                if metered:
+                    enabled.add(BALANCE_METERED_CAPABILITY)
+                    self.balance_metered_enabled = True
                 self.optional_token_capabilities = frozenset(enabled)
 
         overlap = self.freeze_reasons & self.throttle_reasons
@@ -629,6 +641,8 @@ class AuthService:
             return await self._create_transfer_grant(account_id, args)
         if capability == BALANCE_PURCHASE_CAPABILITY:
             return await self._create_purchase_grant(account_id, args)
+        if capability == BALANCE_METERED_CAPABILITY:
+            return await self._create_metered_grant(account_id, args)
 
         delegatable = args.get("delegatable", False)
         if type(delegatable) is not bool:
@@ -865,6 +879,104 @@ class AuthService:
         return await self._purchase_call(lambda: self.store.purchase_release(
             intent=args["intent"], operation_id=args["operation_id"], reason=args["reason"],
             audit=audit_hook("auth.purchase_released", actor="AUTH"),
+        ))
+
+    # -- metered activity: owner grants, Balance uid verbs, opt-in ----------
+
+    async def _create_metered_grant(
+        self, account_id: str, args: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Owner-created `balance_metered` grant (opt-in only).
+
+        Exact lifetime limit: `asset_code`, `service_id` and
+        `max_total_subunits`. Optional `max_invocations` and
+        `expires_in_days`. A USD ceiling, delegation or a scope are refused,
+        not ignored."""
+        if not self.balance_metered_enabled:
+            raise RpcError("bad_request", f"unknown capability {BALANCE_METERED_CAPABILITY!r}")
+        allowed = {
+            "capability", "account_id", "asset_code", "service_id", "max_total_subunits",
+            "max_invocations", "expires_in_days", "created_by",
+        }
+        neutral = {"max_spend_usd": None, "delegatable": False, "scope": {}}
+        for key in set(args) - allowed:
+            if key not in neutral or args[key] != neutral[key] or (
+                key == "delegatable" and type(args[key]) is not bool
+            ):
+                raise RpcError("bad_request", f"unsupported metered grant field {key!r}")
+        try:
+            result = self.store.create_metered_grant(
+                account_id=account_id,
+                asset_code=args.get("asset_code"),
+                service_id=args.get("service_id"),
+                max_total_subunits=args.get("max_total_subunits"),
+                max_invocations=args.get("max_invocations"),
+                expires_in_days=args.get("expires_in_days"),
+                created_by=str(args.get("created_by") or "OWNER"),
+                audit=audit_hook(
+                    "grant.created", actor="OWNER",
+                    payload=lambda r: {**r, "scope": {}},
+                ),
+            )
+        except InvalidAuthorityInput as exc:
+            raise RpcError("bad_request", str(exc)) from None
+        await self.relay.flush()
+        return result
+
+    def _require_metered(self) -> None:
+        if not self.balance_metered_enabled:
+            raise RpcError("denied")
+
+    async def _metered_call(self, call) -> dict[str, Any]:
+        """One store metered step. Malformed input is `bad_request` and
+        changes nothing; any other failure propagates (outcome unknown)."""
+        self._require_metered()
+        try:
+            result = call()
+        except (InvalidAuthorityInput, ValueError) as exc:
+            raise RpcError("bad_request", str(exc)) from None
+        await self.relay.flush()
+        return result
+
+    async def metered_reserve(self, ctx: CallContext, args: dict[str, Any]) -> dict[str, Any]:
+        self._require_metered()
+        if set(args) != {"intent", "token_id"}:
+            raise RpcError("bad_request", "metered_reserve takes intent and token_id")
+        return await self._metered_call(lambda: self.store.metered_reserve(
+            intent=args["intent"], token_id=args["token_id"],
+            audit=audit_hook("auth.metered_reserved", actor="AUTH"),
+            denial_audit=audit_hook("auth.metered_denied", actor="AUTH"),
+        ))
+
+    async def metered_claim(self, ctx: CallContext, args: dict[str, Any]) -> dict[str, Any]:
+        self._require_metered()
+        if set(args) != {"intent"}:
+            raise RpcError("bad_request", "metered_claim takes intent")
+        return await self._metered_call(lambda: self.store.metered_claim(
+            intent=args["intent"],
+            audit=audit_hook("auth.metered_claimed", actor="AUTH"),
+            denial_audit=audit_hook("auth.metered_denied", actor="AUTH"),
+        ))
+
+    async def metered_cancel(self, ctx: CallContext, args: dict[str, Any]) -> dict[str, Any]:
+        self._require_metered()
+        if set(args) != {"intent", "reason"}:
+            raise RpcError("bad_request", "metered_cancel takes intent and reason")
+        return await self._metered_call(lambda: self.store.metered_cancel(
+            intent=args["intent"], reason=args["reason"],
+            audit=audit_hook("auth.metered_cancelled", actor="AUTH"),
+        ))
+
+    async def metered_settle(self, ctx: CallContext, args: dict[str, Any]) -> dict[str, Any]:
+        self._require_metered()
+        if set(args) != {"intent", "operation_id", "charged_amount"}:
+            raise RpcError(
+                "bad_request", "metered_settle takes intent, operation_id and charged_amount",
+            )
+        return await self._metered_call(lambda: self.store.metered_settle(
+            intent=args["intent"], operation_id=args["operation_id"],
+            charged_amount=args["charged_amount"],
+            audit=audit_hook("auth.metered_settled", actor="AUTH"),
         ))
 
     async def revoke_grant(self, ctx: CallContext, args: dict[str, Any]) -> dict[str, Any]:
@@ -1119,6 +1231,16 @@ class AuthService:
                 ("purchase_cancel", self.purchase_cancel),
                 ("purchase_complete", self.purchase_complete),
                 ("purchase_release", self.purchase_release),
+            ):
+                handlers[verb] = handler
+                policy.verb_uids[verb] = {self.balance_reader_uid}
+        if self.balance_metered_enabled and self.balance_reader_uid is not None:
+            # Opt-in only (balance.account_metered). Balance uid only.
+            for verb, handler in (
+                ("metered_reserve", self.metered_reserve),
+                ("metered_claim", self.metered_claim),
+                ("metered_cancel", self.metered_cancel),
+                ("metered_settle", self.metered_settle),
             ):
                 handlers[verb] = handler
                 policy.verb_uids[verb] = {self.balance_reader_uid}

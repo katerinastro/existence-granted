@@ -60,6 +60,11 @@ from common.config import (
     Role,
     balance_log_delivery_enabled,
 )
+from common.metered_incident_events import (
+    INCIDENT_EVENT_TYPES,
+    InvalidIncidentEvent,
+    check_incident_event,
+)
 from common.outbox_relay import OutboxRelay
 from common.redact import default_redactor
 
@@ -72,12 +77,15 @@ log = logging.getLogger(__name__)
 BALANCE_PRODUCER_LABEL = "balance_service"
 
 #: Every event type the store writes; the only ones this delivery will send.
-DELIVERABLE_EVENT_TYPES: frozenset[str] = frozenset(EVENT_TYPES.values()) | SETUP_EVENT_TYPES
+DELIVERABLE_EVENT_TYPES: frozenset[str] = (
+    frozenset(EVENT_TYPES.values()) | SETUP_EVENT_TYPES | INCIDENT_EVENT_TYPES
+)
 
 #: Local rejection codes (row kept, status `rejected`, never sent).
 REJECT_UNAPPROVED_TYPE = "unapproved_event_type"
 REJECT_REDACTION = "redaction_would_alter"
 REJECT_UNREADABLE = "unreadable_event"
+REJECT_MALFORMED = "malformed_financial_event"
 
 #: Same names the Trusted Log reads (common.config), so both sides consult
 #: one setting.
@@ -202,6 +210,8 @@ def prepare_check(row: sqlite3.Row) -> str | None:
     The log refuses a monetary event the redactor would alter, instead of
     storing a changed amount, account or reference. Checking here first
     avoids sending such content at all and gives a clear local reason.
+    Metered incident events must also have exactly their approved shape
+    (common.metered_incident_events), the same check the log applies.
     Event content is immutable, so a failing row can never pass later.
     """
     if row["event_type"] not in DELIVERABLE_EVENT_TYPES:
@@ -215,6 +225,12 @@ def prepare_check(row: sqlite3.Row) -> str | None:
             return REJECT_REDACTION
         if default_redactor.scrub_text(actor) != actor:
             return REJECT_REDACTION
+        if row["event_type"] in INCIDENT_EVENT_TYPES:
+            # The exact shape the Trusted Log will require (same check).
+            try:
+                check_incident_event(row["event_type"], payload)
+            except InvalidIncidentEvent:
+                return REJECT_MALFORMED
     except (TypeError, ValueError, RecursionError):
         return REJECT_UNREADABLE
     return None

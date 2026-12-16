@@ -66,8 +66,10 @@ Refused requests are not recorded and may be retried.
 Events
 ------
 Every committed operation writes one event into the local `audit_outbox` in
-the same transaction. Delivery to the Trusted Log is separate, post-commit
-and opt-in (delivery.py); a delivery failure never changes ledger state.
+the same transaction. So does every metered incident, when it is opened and
+when it is resolved (metered_events.py). Delivery to the Trusted Log is
+separate, post-commit and opt-in (delivery.py); a delivery failure never
+changes ledger state.
 """
 
 from __future__ import annotations
@@ -83,8 +85,11 @@ from pathlib import Path
 from typing import Any
 
 from common.dbutil import connect, transaction, utc_now
+from common.metered_incident_events import INCIDENT_EVENT_TYPES
 
 from . import outbox
+from .metered_events import verify_incident_events
+from .metered_schema import METERED_SCHEMA_STATEMENTS, migrate_incidents_v6
 from .purchase_schema import PURCHASE_SCHEMA_STATEMENTS
 from .transfer_schema import RECONCILE_SCHEMA_STATEMENTS, TRANSFER_SCHEMA_STATEMENTS
 from .amounts import (
@@ -114,7 +119,11 @@ from .errors import (
 #: 3: adds transfer_reconcile_cursor (transfer_schema.py).
 #: 4: adds purchase_offers, purchase_requests and purchase_reconcile_cursor
 #: (purchase_schema.py).
-SCHEMA_VERSION = 4
+#: 5: adds metered_quotes, metered_requests, metered_incidents and
+#: metered_reconcile_cursor (metered_schema.py).
+#: 6: rebuilds metered_incidents (proposed vs committed charge, content-bound
+#: evidence) and writes their outbox events (metered_schema.py).
+SCHEMA_VERSION = 6
 
 KIND_AGENT = "agent"
 KIND_SYSTEM = "system"
@@ -537,6 +546,16 @@ class BalanceStore:
             if version < 4:
                 for statement in PURCHASE_SCHEMA_STATEMENTS:
                     conn.execute(statement)
+            # Version 5 (additive): metered activity settlement. No existing
+            # row changes. All of it commits with the version, or none of it.
+            if version < 5:
+                for statement in METERED_SCHEMA_STATEMENTS:
+                    conn.execute(statement)
+            # Version 6: metered_incidents rebuilt in place (every row kept)
+            # and an outbox event for each existing incident. All of it
+            # commits with the version, or none of it.
+            if version < 6:
+                migrate_incidents_v6(conn)
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
     # -- lookups -------------------------------------------------------------
@@ -1428,6 +1447,10 @@ class BalanceStore:
                     "SELECT event_id, event_type, actor, payload, occurred_at FROM audit_outbox"
                 )
             }
+            incidents = {
+                r["incident_id"]: dict(r)
+                for r in conn.execute("SELECT * FROM metered_incidents")
+            }
 
         def is_int(v: Any) -> bool:
             return type(v) is int
@@ -1527,7 +1550,9 @@ class BalanceStore:
                 problems.append(f"event {event_id}: no operation")
 
         problems.extend(self._verify_setup_events(assets, accounts, events))
-        known_events = operation_events | SETUP_EVENT_TYPES
+        # Metered incidents: exactly their opened/resolved events, exact content.
+        problems.extend(verify_incident_events(incidents, events))
+        known_events = operation_events | SETUP_EVENT_TYPES | INCIDENT_EVENT_TYPES
         for event_id, event in events.items():
             if event["event_type"] not in known_events:
                 problems.append(f"event {event_id}: unknown event type")

@@ -49,6 +49,7 @@ from common.transfer_intent import intent_digest
 from services.auth_service.accounts import create_account, create_execution
 from services.auth_service.service import AuthService
 from services.balance_service.errors import InvalidRequest, NotAuthorized, SetupConflict
+from services.balance_service.metered_schema import METERED_TABLES
 from services.balance_service.purchases import (
     PURCHASE_VERBS,
     BalancePurchases,
@@ -1157,6 +1158,8 @@ def test_version_3_balance_database_gains_purchases(tmp_path):
     store.issue(FUNDER, "fund-x", asset_code=ASSET, amount=UNIT,
                 to_account_id="wallet-x", funding_ref="funding-x")
     with transaction(store.db) as conn:
+        for table in METERED_TABLES:
+            conn.execute(f"DROP TABLE {table}")  # version 5
         for table in ("purchase_reconcile_cursor", "purchase_requests", "purchase_offers"):
             conn.execute(f"DROP TABLE {table}")
         conn.execute("PRAGMA user_version = 3")
@@ -1165,7 +1168,7 @@ def test_version_3_balance_database_gains_purchases(tmp_path):
 
     reopened = BalanceStore(path)
     try:
-        assert reopened.db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 4
+        assert reopened.db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 6
         for table in ("purchase_offers", "purchase_requests", "purchase_reconcile_cursor"):
             assert reopened.db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
         assert [tuple(r) for r in reopened.db.execute(
@@ -1182,6 +1185,8 @@ def test_migration_is_all_or_nothing(tmp_path):
     store = BalanceStore(path)
     store.define_asset(ADMIN, ASSET)
     with transaction(store.db) as conn:
+        for table in METERED_TABLES:
+            conn.execute(f"DROP TABLE {table}")  # version 5
         conn.execute("DROP TABLE purchase_reconcile_cursor")
         conn.execute("DROP TABLE purchase_requests")
         # purchase_offers is left in place: creating it again must fail and

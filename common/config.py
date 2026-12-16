@@ -291,6 +291,34 @@ def balance_account_purchases_enabled(config: Config) -> bool:
     return section.get(BALANCE_PURCHASES_FLAG) is True
 
 
+#: Where the metered activity settlement opt-in lives: `balance.account_metered`.
+BALANCE_METERED_FLAG = "account_metered"
+
+#: The dedicated token capability for metered activity (resource consumption
+#: charged at the verified, incurred cost up to an authorized maximum).
+#: Owner-issued only, and only while metered settlement is enabled; never
+#: minted by token refresh. Distinct from the read, transfer and purchase
+#: capabilities: none of those can start metered work, and a metered token
+#: can do nothing else. See docs/balance-and-transactions.md, "Metered
+#: activity settlement".
+BALANCE_METERED_CAPABILITY = "balance_metered"
+
+
+def balance_account_metered_enabled(config: Config) -> bool:
+    """True only when metered activity settlement is switched on.
+
+    Same shape as balance_account_purchases_enabled: the optional Balance
+    role is configured (`service_users.balance`) and `balance.account_metered`
+    is the boolean `true`. Anything else answers False. Never raises.
+    """
+    if not config.has_role(Role.BALANCE):
+        return False
+    section = config.raw.get(BALANCE_SECTION)
+    if not isinstance(section, dict):
+        return False
+    return section.get(BALANCE_METERED_FLAG) is True
+
+
 def tls_options(config: Config, host: str) -> dict[str, Any]:
     tls = config.section("tls")
     credentials_dir = os.environ.get("CREDENTIALS_DIRECTORY")

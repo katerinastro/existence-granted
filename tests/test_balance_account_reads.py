@@ -239,11 +239,11 @@ def test_shipped_config_does_not_enable_account_reads(config, tmp_path):
     assert not balance_account_reads_enabled(config)
     assert set(TOKEN_PREFIXES) == {"infer", "fetch", "cap", "pkg", "git"}
     assert BALANCE_READ_CAPABILITY not in TOKEN_PREFIXES
-    # Opt-in capabilities only: reads, and (since internal transfers and
-    # fixed-price purchases) the separate transfer and purchase capabilities.
-    # None is enabled by the shipped config.
+    # Opt-in capabilities only: reads, and (since internal transfers,
+    # fixed-price purchases and metered settlement) the separate transfer,
+    # purchase and metered capabilities. None is enabled by the shipped config.
     assert set(OPTIONAL_TOKEN_PREFIXES) == {
-        BALANCE_READ_CAPABILITY, "balance_transfer", "balance_purchase",
+        BALANCE_READ_CAPABILITY, "balance_transfer", "balance_purchase", "balance_metered",
     }
 
     with pytest.raises(ConfigError):
