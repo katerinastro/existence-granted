@@ -334,6 +334,58 @@ off; if it is switched on again before they expire, they
 are accepted again. Revoke them explicitly if that is not
 wanted.)
 
+### Internal transfer authorization (opt-in)
+
+Off by default. When `service_users.balance` is set and
+`balance.account_transfers` is the boolean `true` (see
+[Balance & Transactions](balance-and-transactions.md),
+"Internal transfers"):
+
+- The owner's `issue_token` accepts the `balance_transfer`
+  capability (prefix `cpbtx_`). It is bound to an account
+  and execution, revoked like other tokens, and never
+  minted by `/token/refresh`. It is separate from
+  `balance_read`; neither can stand in for the other.
+- The owner's `create_grant` accepts
+  `capability: balance_transfer` with `asset_code` and
+  `max_total_subunits` (an exact integer of subunits,
+  required), plus optional `max_invocations` and
+  `expires_in_days`. `max_spend_usd`, `delegatable` and a
+  scope are refused, and `delegate_grant` refuses transfer
+  grants. The limit lives in `transfer_grant_limits`; the
+  REAL USD columns are never used for it.
+- The Balance uid may introspect `balance_transfer` tokens
+  and call four verbs that exist only with the opt-in:
+  `transfer_reserve` (durable reservation against the
+  grant, before funds are held; a refusal is recorded too,
+  as a grant-less `denied` row that is the final answer
+  for that intent, so a concurrent or delayed retry can
+  never turn it into a reservation), `transfer_claim` (the
+  single-use ordering point: re-checks freeze, the
+  reserving token and binding, and the grant; `claimed` or
+  durably `denied`), `transfer_cancel` (only before the
+  claim; writes a tombstone for an unseen request) and
+  `transfer_complete` (records the capture operation). All
+  are idempotent per (account, request id) and bound to
+  the intent digest; another intent under the same id is
+  `conflict`.
+- Transfer reservations never expire on a timer and are
+  not touched by the reservation sweep.
+- Events `auth.transfer_reserved`, `auth.transfer_claimed`
+  and `auth.transfer_completed` are written with their
+  change (all-or-nothing). `auth.transfer_denied` (a
+  refused reservation or claim) and
+  `auth.transfer_cancelled` restrict authority and use the
+  audit-gap fallback. Payloads carry identifiers and state,
+  never amounts, wallets or assets.
+- In production the Balance uid must belong to no other
+  role, as for reads.
+
+Without the setting nothing changes: `balance_transfer` is
+an unknown capability for tokens and grants, and the
+transfer verbs do not exist. This service still never sees
+balances; Balance never decides permission.
+
 ## Example
 
 Suppose Account A has permission to spend up to $100

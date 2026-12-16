@@ -31,9 +31,11 @@ from fastapi.responses import JSONResponse
 from common.clients import LogClient
 from common.config import (
     BALANCE_READ_CAPABILITY,
+    BALANCE_TRANSFER_CAPABILITY,
     Config,
     Role,
     balance_account_reads_enabled,
+    balance_account_transfers_enabled,
     get_config,
     tls_options,
 )
@@ -163,21 +165,38 @@ class AuthService:
         # any other role the opt-in is refused here (fail closed: no extra
         # introspect permission, no `balance_read` issuance or validation),
         # whatever the Balance side does.
+        #
+        # Internal account-to-account transfers (opt-in, off by default,
+        # `balance.account_transfers`) follow the same rules: the owner may
+        # issue `balance_transfer` tokens and create transfer grants, and the
+        # Balance uid may introspect them and call the four transfer_* verbs.
+        # See docs/balance-and-transactions.md, "Internal transfers".
         self.balance_reader_uid: int | None = None
         self.optional_token_capabilities: frozenset[str] = frozenset()
-        if balance_account_reads_enabled(config):
+        self.balance_transfers_enabled = False
+        reads = balance_account_reads_enabled(config)
+        transfers = balance_account_transfers_enabled(config)
+        if reads or transfers:
             reader_uid = config.uid(Role.BALANCE)
             shared = sorted(
                 r.value for r in config.roles_of_uid(reader_uid) if r is not Role.BALANCE
             )
             if config.is_production and shared:
                 log.error(
-                    "Refusing Balance account reads in production: the Balance uid %s "
-                    "is shared with %s", reader_uid, ", ".join(shared),
+                    "Refusing Balance account %s in production: the Balance uid %s "
+                    "is shared with %s",
+                    " and ".join(n for n, on in (("reads", reads), ("transfers", transfers)) if on),
+                    reader_uid, ", ".join(shared),
                 )
             else:
                 self.balance_reader_uid = reader_uid
-                self.optional_token_capabilities = frozenset({BALANCE_READ_CAPABILITY})
+                enabled = set()
+                if reads:
+                    enabled.add(BALANCE_READ_CAPABILITY)
+                if transfers:
+                    enabled.add(BALANCE_TRANSFER_CAPABILITY)
+                    self.balance_transfers_enabled = True
+                self.optional_token_capabilities = frozenset(enabled)
 
         overlap = self.freeze_reasons & self.throttle_reasons
         if overlap:
@@ -313,7 +332,10 @@ class AuthService:
     async def introspect(self, ctx: CallContext, args: dict[str, Any]) -> dict[str, Any]:
         if (
             self._balance_reader_only(ctx)
-            and args.get("capability") != BALANCE_READ_CAPABILITY
+            and not (
+                isinstance(args.get("capability"), str)
+                and args["capability"] in self.optional_token_capabilities
+            )
         ):
             # Least privilege: the Balance reader learns nothing about other
             # credentials. Nothing is read, written or logged.
@@ -590,6 +612,9 @@ class AuthService:
         if get_account(self.store.db, account_id) is None:
             raise RpcError("bad_request", "Unknown account")
 
+        if capability == BALANCE_TRANSFER_CAPABILITY:
+            return await self._create_transfer_grant(account_id, args)
+
         delegatable = args.get("delegatable", False)
         if type(delegatable) is not bool:
             raise RpcError("bad_request", "Invalid delegatable flag")
@@ -622,6 +647,107 @@ class AuthService:
             raise RpcError("bad_request", str(exc)) from None
         await self.relay.flush()
         return result
+
+    async def _create_transfer_grant(
+        self, account_id: str, args: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Owner-created `balance_transfer` grant (opt-in only).
+
+        The limit is exact: `asset_code` plus `max_total_subunits` (an
+        integer of subunits). Optional `max_invocations` and
+        `expires_in_days` bind as for other grants. A legacy USD ceiling,
+        delegation or a scope are refused, not ignored.
+        """
+        if not self.balance_transfers_enabled:
+            # Same answer as an unknown token capability: the form does not
+            # exist unless transfers are enabled.
+            raise RpcError("bad_request", f"unknown capability {BALANCE_TRANSFER_CAPABILITY!r}")
+        allowed = {
+            "capability", "account_id", "asset_code", "max_total_subunits",
+            "max_invocations", "expires_in_days", "created_by",
+        }
+        neutral = {"max_spend_usd": None, "delegatable": False, "scope": {}}
+        for key in set(args) - allowed:
+            if key not in neutral or args[key] != neutral[key] or (
+                key == "delegatable" and type(args[key]) is not bool
+            ):
+                raise RpcError("bad_request", f"unsupported transfer grant field {key!r}")
+        try:
+            result = self.store.create_transfer_grant(
+                account_id=account_id,
+                asset_code=args.get("asset_code"),
+                max_total_subunits=args.get("max_total_subunits"),
+                max_invocations=args.get("max_invocations"),
+                expires_in_days=args.get("expires_in_days"),
+                created_by=str(args.get("created_by") or "OWNER"),
+                audit=audit_hook(
+                    "grant.created", actor="OWNER",
+                    payload=lambda r: {**r, "scope": {}},
+                ),
+            )
+        except InvalidAuthorityInput as exc:
+            raise RpcError("bad_request", str(exc)) from None
+        await self.relay.flush()
+        return result
+
+    # -- internal transfers: Balance uid only, opt-in ----------------------
+
+    def _require_transfers(self) -> None:
+        if not self.balance_transfers_enabled:
+            raise RpcError("denied")
+
+    async def _transfer_call(self, call, *, flush: bool = True) -> dict[str, Any]:
+        """Run one store transfer step. Malformed input is `bad_request` and
+        changes nothing. Any other failure propagates (internal_error): the
+        caller must treat the outcome as unknown and ask again."""
+        self._require_transfers()
+        try:
+            result = call()
+        except (InvalidAuthorityInput, ValueError) as exc:
+            raise RpcError("bad_request", str(exc)) from None
+        if flush:
+            await self.relay.flush()
+        return result
+
+    async def transfer_reserve(self, ctx: CallContext, args: dict[str, Any]) -> dict[str, Any]:
+        self._require_transfers()
+        if set(args) != {"intent", "token_id"}:
+            raise RpcError("bad_request", "transfer_reserve takes intent and token_id")
+        hook = audit_hook(
+            "auth.transfer_reserved", actor="AUTH",
+        )
+        return await self._transfer_call(lambda: self.store.transfer_reserve(
+            intent=args["intent"], token_id=args["token_id"], audit=hook,
+            denial_audit=audit_hook("auth.transfer_denied", actor="AUTH"),
+        ))
+
+    async def transfer_claim(self, ctx: CallContext, args: dict[str, Any]) -> dict[str, Any]:
+        self._require_transfers()
+        if set(args) != {"intent"}:
+            raise RpcError("bad_request", "transfer_claim takes intent")
+        return await self._transfer_call(lambda: self.store.transfer_claim(
+            intent=args["intent"],
+            audit=audit_hook("auth.transfer_claimed", actor="AUTH"),
+            denial_audit=audit_hook("auth.transfer_denied", actor="AUTH"),
+        ))
+
+    async def transfer_cancel(self, ctx: CallContext, args: dict[str, Any]) -> dict[str, Any]:
+        self._require_transfers()
+        if set(args) != {"intent", "reason"}:
+            raise RpcError("bad_request", "transfer_cancel takes intent and reason")
+        return await self._transfer_call(lambda: self.store.transfer_cancel(
+            intent=args["intent"], reason=args["reason"],
+            audit=audit_hook("auth.transfer_cancelled", actor="AUTH"),
+        ))
+
+    async def transfer_complete(self, ctx: CallContext, args: dict[str, Any]) -> dict[str, Any]:
+        self._require_transfers()
+        if set(args) != {"intent", "operation_id"}:
+            raise RpcError("bad_request", "transfer_complete takes intent and operation_id")
+        return await self._transfer_call(lambda: self.store.transfer_complete(
+            intent=args["intent"], operation_id=args["operation_id"],
+            audit=audit_hook("auth.transfer_completed", actor="AUTH"),
+        ))
 
     async def revoke_grant(self, ctx: CallContext, args: dict[str, Any]) -> dict[str, Any]:
         grant_id = str(args.get("grant_id") or "")
@@ -856,6 +982,17 @@ class AuthService:
                 "freeze": owner | cfg.uids(Role.KILLSWITCH),
             }
         )
+        if self.balance_transfers_enabled and self.balance_reader_uid is not None:
+            # Opt-in only (balance.account_transfers). These verbs do not
+            # exist otherwise, and only the Balance uid may call them.
+            for verb, handler in (
+                ("transfer_reserve", self.transfer_reserve),
+                ("transfer_claim", self.transfer_claim),
+                ("transfer_cancel", self.transfer_cancel),
+                ("transfer_complete", self.transfer_complete),
+            ):
+                handlers[verb] = handler
+                policy.verb_uids[verb] = {self.balance_reader_uid}
         return RpcServer(cfg.paths.auth_socket, handlers=handlers, policy=policy)
 
 

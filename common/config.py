@@ -237,6 +237,31 @@ def balance_account_reads_enabled(config: Config) -> bool:
     return section.get(BALANCE_ACCOUNT_READS_FLAG) is True
 
 
+#: Where the internal account-to-account transfer opt-in lives:
+#: `balance.account_transfers`.
+BALANCE_TRANSFERS_FLAG = "account_transfers"
+
+#: The dedicated token capability for internal account-to-account transfers.
+#: Owner-issued only, and only while transfers are enabled; never minted by
+#: token refresh. Distinct from BALANCE_READ_CAPABILITY: a read token can never
+#: move money. See docs/balance-and-transactions.md, "Internal transfers".
+BALANCE_TRANSFER_CAPABILITY = "balance_transfer"
+
+
+def balance_account_transfers_enabled(config: Config) -> bool:
+    """True only when internal account-to-account transfers are switched on.
+
+    Same shape as balance_account_reads_enabled: the optional Balance role is
+    configured (`service_users.balance`) and `balance.account_transfers` is
+    the boolean `true`. Anything else answers False. Never raises.
+    """
+    if not config.has_role(Role.BALANCE):
+        return False
+    section = config.raw.get(BALANCE_SECTION)
+    if not isinstance(section, dict):
+        return False
+    return section.get(BALANCE_TRANSFERS_FLAG) is True
+
 
 def tls_options(config: Config, host: str) -> dict[str, Any]:
     tls = config.section("tls")

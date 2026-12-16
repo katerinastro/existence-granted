@@ -24,8 +24,11 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from common.config import BALANCE_TRANSFER_CAPABILITY
 from common.dbutil import connect, transaction, utc_now
+from common.transfer_intent import ASSET_RE, intent_digest, normalize_intent
 from .accounts import SCHEMA_STATEMENTS, validate_credential_binding
+from .transfer_authority import COMMITTED_STATES, ensure_transfer_schema
 from .authority_inputs import (
     InvalidAuthorityInput,
     check_amount,
@@ -62,7 +65,12 @@ REFRESH_PREFIX = "cprfr"
 #: account and an execution. "balance_read" = common.config.BALANCE_READ_CAPABILITY.
 OPTIONAL_TOKEN_PREFIXES = {
     "balance_read": "cpbrd",
+    # common.config.BALANCE_TRANSFER_CAPABILITY; never valid for reads.
+    "balance_transfer": "cpbtx",
 }
+
+#: Largest exact monetary transfer limit, in subunits (SQLite INTEGER).
+TRANSFER_LIMIT_MAX = 2**63 - 1
 
 STATE_ACTIVE = "ACTIVE"
 STATE_THROTTLED = "THROTTLED"
@@ -78,6 +86,10 @@ RESERVATION_TTL_SECONDS = 900
 #: entry here is denied outright, which is what makes the grant the thing that
 #: confers authority rather than a record that authority was discussed.
 STANDING_CAPABILITIES = frozenset({"infer", "fetch", "cap", "pkg", "git"})
+
+_TRANSFER_REASON_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+#: Balance operation ids (`op_` + hex) and any other Balance identifier.
+_TRANSFER_OPERATION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:\-]{0,127}$")
 
 _WINDOW_RE = re.compile(r"^(\d+)([smhd])$")
 _WINDOW_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
@@ -390,6 +402,15 @@ class AuthStore:
                 for statement in AUDIT_GAP_SCHEMA_STATEMENTS:
                     conn.execute(statement)
                 conn.execute("PRAGMA user_version = 7")
+
+        with transaction(self.db) as conn:
+            # Internal transfer authorization (opt-in; transfer_authority.py).
+            # Additive and idempotent, so the schema version is unchanged:
+            # the tables stay empty unless transfers are enabled, and code
+            # without transfer verbs can neither create nor claim a row. A
+            # table from before durable reservation denials is rebuilt in
+            # place, rows unchanged (ensure_transfer_schema).
+            ensure_transfer_schema(conn)
 
         with transaction(self.db) as conn:
             columns = {
@@ -1017,6 +1038,12 @@ class AuthStore:
             if not actor_account_id or not parent["delegatable"]:
                 raise ValueError("Delegation not permitted")
 
+            if parent["capability"] == BALANCE_TRANSFER_CAPABILITY:
+                # Delegated transfer authority is an unsupported grant form:
+                # its exact subunit limit would not carry over. Refused here,
+                # and refused again at reservation if such a row exists.
+                raise ValueError("Delegation not permitted")
+
             if recipient_account_id == actor_account_id:
                 raise ValueError("Cannot delegate to self")
 
@@ -1344,6 +1371,474 @@ class AuthStore:
                 action="revoke_grant",
             )
             return ok
+
+    # -- internal transfers (opt-in; see transfer_authority.py) -------------
+    #
+    # Only reachable through AuthService when `balance.account_transfers` is
+    # enabled, and then only from the Balance uid. Amounts and limits are
+    # exact integers of asset subunits; the legacy REAL USD columns are never
+    # read as monetary limits.
+
+    def create_transfer_grant(
+        self,
+        *,
+        account_id: str,
+        asset_code: str,
+        max_total_subunits: int,
+        max_invocations: int | None = None,
+        expires_in_days: int | None = None,
+        created_by: str = "OWNER",
+        audit: AuditHook | None = None,
+    ) -> dict[str, Any]:
+        """Owner-created `balance_transfer` grant for one account and asset.
+
+        `max_total_subunits` is required: the most this grant may ever
+        authorize in total (reserved, claimed and completed transfers count;
+        denied and cancelled ones do not). Never delegatable, no USD ceiling,
+        no scope. Invalid input raises InvalidAuthorityInput before anything
+        is written.
+        """
+        if not isinstance(account_id, str) or not account_id:
+            raise InvalidAuthorityInput("account_id is required")
+        if not isinstance(asset_code, str) or not ASSET_RE.fullmatch(asset_code):
+            raise InvalidAuthorityInput("asset_code is malformed")
+        if (
+            type(max_total_subunits) is not int
+            or not 0 < max_total_subunits <= TRANSFER_LIMIT_MAX
+        ):
+            raise InvalidAuthorityInput(
+                "max_total_subunits must be a positive integer number of subunits"
+            )
+        max_invocations = check_count(max_invocations, name="max_invocations", optional=True)
+        grant_id = f"grant_{secrets.token_hex(6)}"
+        now = datetime.now(timezone.utc)
+        expires = expiry_after_days(now, expires_in_days)
+        with transaction(self.db) as conn:
+            if conn.execute(
+                "SELECT 1 FROM accounts WHERE account_id=?", (account_id,)
+            ).fetchone() is None:
+                raise InvalidAuthorityInput("Unknown account")
+            conn.execute(
+                "INSERT INTO grants (grant_id, capability, scope, max_spend_usd, "
+                "max_invocations, created_at, expires_at, created_by, account_id, "
+                "delegatable, revocable) VALUES (?,?,'{}',NULL,?,?,?,?,?,0,1)",
+                (
+                    grant_id, BALANCE_TRANSFER_CAPABILITY, max_invocations,
+                    now.isoformat(), expires, created_by, account_id,
+                ),
+            )
+            conn.execute(
+                "INSERT INTO transfer_grant_limits (grant_id, asset_code, "
+                "max_total_subunits, created_at) VALUES (?,?,?,?)",
+                (grant_id, asset_code, max_total_subunits, now.isoformat()),
+            )
+            result = {
+                "grant_id": grant_id,
+                "account_id": account_id,
+                "capability": BALANCE_TRANSFER_CAPABILITY,
+                "expires_at": expires,
+            }
+            if audit is not None:
+                audit(conn, dict(result))
+        return result
+
+    @staticmethod
+    def _transfer_row(conn: sqlite3.Connection, intent: dict[str, Any]) -> sqlite3.Row | None:
+        return conn.execute(
+            "SELECT * FROM transfer_authorizations WHERE account_id=? AND request_id=?",
+            (intent["account_id"], intent["request_id"]),
+        ).fetchone()
+
+    @staticmethod
+    def _transfer_view(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "outcome": row["state"],
+            "reservation_id": row["reservation_id"],
+            "grant_id": row["grant_id"],
+            "reason": row["reason"],
+            "operation_id": row["operation_id"],
+        }
+
+    @staticmethod
+    def _transfer_outcome(outcome: str, reason: str | None = None) -> dict[str, Any]:
+        """An answer with no authorization row behind it (`conflict`,
+        `unknown`)."""
+        return {
+            "outcome": outcome, "reservation_id": None, "grant_id": None,
+            "reason": reason, "operation_id": None,
+        }
+
+    @staticmethod
+    def _transfer_audit(row: sqlite3.Row) -> dict[str, Any]:
+        """Audit payload: identifiers and state only. No amount, wallet or
+        asset, so authority events reveal no balance information."""
+        return {
+            "reservation_id": row["reservation_id"],
+            "account_id": row["account_id"],
+            "execution_id": row["execution_id"],
+            "request_id": row["request_id"],
+            "intent_digest": row["intent_digest"],
+            "grant_id": row["grant_id"],
+            "state": row["state"],
+            "reason": row["reason"],
+        }
+
+    @staticmethod
+    def _transfer_grant_limit(
+        conn: sqlite3.Connection, grant: sqlite3.Row
+    ) -> sqlite3.Row | None:
+        """The exact limit of a SUPPORTED transfer grant, else None.
+
+        Supported means: created by create_transfer_grant (an exact subunit
+        limit row exists), not delegated and not delegatable, no legacy USD
+        ceiling, empty scope. Any other form is refused, never used with
+        some of its limits ignored.
+        """
+        if grant["capability"] != BALANCE_TRANSFER_CAPABILITY:
+            return None
+        if grant["parent_grant_id"] is not None or grant["delegatable"]:
+            return None
+        if grant["max_spend_usd"] is not None:
+            return None
+        try:
+            if json.loads(grant["scope"] or "{}") != {}:
+                return None
+        except ValueError:
+            return None
+        return conn.execute(
+            "SELECT * FROM transfer_grant_limits WHERE grant_id=?", (grant["grant_id"],)
+        ).fetchone()
+
+    @staticmethod
+    def _transfer_committed(conn: sqlite3.Connection, grant_id: str) -> int:
+        """Exact subunits authorized under a grant and not released. Summed
+        in Python: SQLite would turn an overflowing SUM into a REAL."""
+        placeholders = ",".join("?" for _ in COMMITTED_STATES)
+        total = 0
+        for row in conn.execute(
+            "SELECT amount FROM transfer_authorizations "
+            f"WHERE grant_id=? AND state IN ({placeholders})",
+            (grant_id, *COMMITTED_STATES),
+        ):
+            total += row["amount"]
+        return total
+
+    def _select_transfer_grant(
+        self, conn: sqlite3.Connection, intent: dict[str, Any]
+    ) -> tuple[str | None, str | None]:
+        rows = conn.execute(
+            "SELECT * FROM grants WHERE capability=? AND account_id=? "
+            "AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?) "
+            "ORDER BY (expires_at IS NULL), expires_at ASC, created_at ASC",
+            (BALANCE_TRANSFER_CAPABILITY, intent["account_id"], utc_now()),
+        ).fetchall()
+        unsupported = exhausted = False
+        for grant in rows:
+            limit = self._transfer_grant_limit(conn, grant)
+            if limit is None:
+                unsupported = True
+                continue
+            if limit["asset_code"] != intent["asset_code"]:
+                continue
+            if (
+                grant["max_invocations"] is not None
+                and grant["invocations_used"] >= grant["max_invocations"]
+            ):
+                exhausted = True
+                continue
+            committed = self._transfer_committed(conn, grant["grant_id"])
+            if committed + intent["amount"] > limit["max_total_subunits"]:
+                exhausted = True
+                continue
+            return grant["grant_id"], None
+        if exhausted:
+            return None, "grant_exhausted"
+        if unsupported:
+            return None, "unsupported_grant"
+        return None, "no_active_grant"
+
+    def _transfer_grant_active(self, conn: sqlite3.Connection, row: sqlite3.Row) -> bool:
+        grant = conn.execute(
+            "SELECT * FROM grants WHERE grant_id=?", (row["grant_id"],)
+        ).fetchone()
+        if grant is None or grant["revoked_at"] is not None:
+            return False
+        if grant["expires_at"] is not None and grant["expires_at"] <= utc_now():
+            return False
+        if grant["account_id"] != row["account_id"]:
+            return False
+        limit = self._transfer_grant_limit(conn, grant)
+        return limit is not None and limit["asset_code"] == row["asset_code"]
+
+    @staticmethod
+    def _transfer_token_ok(
+        conn: sqlite3.Connection, token_id: str | None, account_id: str, execution_id: str,
+    ) -> bool:
+        """The reserving token is still a valid `balance_transfer` token of
+        exactly this account and execution, and the binding is current."""
+        if not isinstance(token_id, str) or not token_id:
+            return False
+        row = conn.execute("SELECT * FROM tokens WHERE token_id=?", (token_id,)).fetchone()
+        if (
+            row is None
+            or row["revoked_at"] is not None
+            or row["expires_at"] <= utc_now()
+            or row["capability"] != BALANCE_TRANSFER_CAPABILITY
+            or row["account_id"] != account_id
+            or row["execution_id"] != execution_id
+        ):
+            return False
+        try:
+            validate_credential_binding(conn, account_id=account_id, execution_id=execution_id)
+        except ValueError:
+            return False
+        return True
+
+    def transfer_reserve(
+        self, *, intent: Any, token_id: Any,
+        audit: AuditHook | None = None,
+        denial_audit: AuditHook | None = None,
+    ) -> dict[str, Any]:
+        """Durably reserve authority for one transfer intent (before any hold).
+
+        Idempotent per (account_id, request_id): the same intent again returns
+        the stored row whatever its state, without re-checking anything (a
+        replay grants nothing new); a different intent under the same id is a
+        `conflict`. A new reservation needs, in one write transaction: system
+        not frozen, the token valid for exactly this account and execution,
+        and a supported grant for the asset with room for the exact amount.
+
+        A refusal is recorded too, as a `denied` row bound to the intent
+        (no grant, no invocation, nothing counted). It is the final answer
+        for this intent: a concurrent or later reservation of the same
+        intent, even after a freeze lifts or capacity frees, returns the
+        same denial, so Balance may release the request on it without
+        risking a reservation nobody will ever resolve.
+        """
+        intent = normalize_intent(intent)
+        digest = intent_digest(intent)
+        if not isinstance(token_id, str) or not token_id:
+            raise InvalidAuthorityInput("token_id is required")
+        with transaction(self.db) as conn:
+            existing = self._transfer_row(conn, intent)
+            if existing is not None:
+                if existing["intent_digest"] != digest:
+                    return self._transfer_outcome("conflict")
+                return self._transfer_view(existing)
+            grant_id: str | None = None
+            if self._frozen_under_lock(conn):
+                denial: str | None = "frozen"
+            elif not self._transfer_token_ok(
+                conn, token_id, intent["account_id"], intent["execution_id"],
+            ):
+                denial = "invalid_credential"
+            else:
+                grant_id, denial = self._select_transfer_grant(conn, intent)
+            if denial is not None:
+                now = utc_now()
+                conn.execute(
+                    "INSERT INTO transfer_authorizations (reservation_id, account_id, "
+                    "request_id, intent_digest, execution_id, payer_account_id, "
+                    "payee_account_id, asset_code, amount, token_id, grant_id, state, "
+                    "reason, created_at, closed_at) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,NULL,'denied',?,?,?)",
+                    (
+                        f"xres_{secrets.token_hex(24)}", intent["account_id"],
+                        intent["request_id"], digest, intent["execution_id"],
+                        intent["payer_account_id"], intent["payee_account_id"],
+                        intent["asset_code"], intent["amount"], token_id, denial,
+                        now, now,
+                    ),
+                )
+                row = self._transfer_row(conn, intent)
+                self._restrictive_audit(
+                    conn, denial_audit, self._transfer_audit(row),
+                    action="transfer_reserve_denied",
+                )
+                return self._transfer_view(row)
+
+            conn.execute(
+                "INSERT INTO transfer_authorizations (reservation_id, account_id, "
+                "request_id, intent_digest, execution_id, payer_account_id, "
+                "payee_account_id, asset_code, amount, token_id, grant_id, state, "
+                "created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,'reserved',?)",
+                (
+                    f"xres_{secrets.token_hex(24)}", intent["account_id"],
+                    intent["request_id"], digest, intent["execution_id"],
+                    intent["payer_account_id"], intent["payee_account_id"],
+                    intent["asset_code"], intent["amount"], token_id, grant_id,
+                    utc_now(),
+                ),
+            )
+            # Invocations are consumed at reservation, as for `reserve`.
+            conn.execute(
+                "UPDATE grants SET invocations_used = invocations_used + 1 "
+                "WHERE grant_id = ?",
+                (grant_id,),
+            )
+            row = self._transfer_row(conn, intent)
+            if audit is not None:
+                audit(conn, self._transfer_audit(row))
+            return self._transfer_view(row)
+
+    def transfer_claim(
+        self, *, intent: Any,
+        audit: AuditHook | None = None,
+        denial_audit: AuditHook | None = None,
+    ) -> dict[str, Any]:
+        """The single-use authorization ordering point.
+
+        Called by Balance only after the funds are held. For a `reserved` row,
+        re-checks in one write transaction: not frozen, the reserving token
+        still valid and bound, the grant still active and supported. Then
+        either `claimed` (the transfer may complete, whatever happens later)
+        or `denied` (durable and terminal; the hold may be released). Any
+        other state is returned unchanged, so a lost reply is recovered by
+        asking again. A different intent under the same id is a `conflict`.
+        """
+        intent = normalize_intent(intent)
+        digest = intent_digest(intent)
+        with transaction(self.db) as conn:
+            row = self._transfer_row(conn, intent)
+            if row is None:
+                return self._transfer_outcome("unknown")
+            if row["intent_digest"] != digest:
+                return self._transfer_outcome("conflict")
+            if row["state"] != "reserved":
+                return self._transfer_view(row)
+
+            reason = None
+            if self._frozen_under_lock(conn):
+                reason = "frozen"
+            elif not self._transfer_token_ok(
+                conn, row["token_id"], row["account_id"], row["execution_id"],
+            ):
+                reason = "invalid_credential"
+            elif not self._transfer_grant_active(conn, row):
+                reason = "grant_inactive"
+
+            now = utc_now()
+            if reason is not None:
+                conn.execute(
+                    "UPDATE transfer_authorizations SET state='denied', reason=?, "
+                    "closed_at=? WHERE reservation_id=? AND state='reserved'",
+                    (reason, now, row["reservation_id"]),
+                )
+                row = self._transfer_row(conn, intent)
+                self._restrictive_audit(
+                    conn, denial_audit, self._transfer_audit(row),
+                    action="transfer_claim_denied",
+                )
+                return self._transfer_view(row)
+
+            conn.execute(
+                "UPDATE transfer_authorizations SET state='claimed', claimed_at=? "
+                "WHERE reservation_id=? AND state='reserved'",
+                (now, row["reservation_id"]),
+            )
+            row = self._transfer_row(conn, intent)
+            if audit is not None:
+                audit(conn, self._transfer_audit(row))
+            return self._transfer_view(row)
+
+    def transfer_cancel(
+        self, *, intent: Any, reason: Any, audit: AuditHook | None = None,
+    ) -> dict[str, Any]:
+        """Cancel an UNCLAIMED reservation, durably.
+
+        `reserved` becomes `cancelled`. An id Auth has never seen gets a
+        `cancelled` tombstone bound to the intent, so a reservation arriving
+        late can never revive it. `claimed` and `completed` are returned
+        unchanged: an authorized transfer is completed, not cancelled.
+        """
+        intent = normalize_intent(intent)
+        digest = intent_digest(intent)
+        if not isinstance(reason, str) or not _TRANSFER_REASON_RE.fullmatch(reason):
+            raise InvalidAuthorityInput("reason must be a short lowercase code")
+        with transaction(self.db) as conn:
+            row = self._transfer_row(conn, intent)
+            now = utc_now()
+            if row is None:
+                conn.execute(
+                    "INSERT INTO transfer_authorizations (reservation_id, account_id, "
+                    "request_id, intent_digest, execution_id, payer_account_id, "
+                    "payee_account_id, asset_code, amount, token_id, grant_id, state, "
+                    "reason, created_at, closed_at) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,NULL,NULL,'cancelled',?,?,?)",
+                    (
+                        f"xres_{secrets.token_hex(24)}", intent["account_id"],
+                        intent["request_id"], digest, intent["execution_id"],
+                        intent["payer_account_id"], intent["payee_account_id"],
+                        intent["asset_code"], intent["amount"], reason, now, now,
+                    ),
+                )
+            elif row["intent_digest"] != digest:
+                return self._transfer_outcome("conflict")
+            elif row["state"] == "reserved":
+                conn.execute(
+                    "UPDATE transfer_authorizations SET state='cancelled', reason=?, "
+                    "closed_at=? WHERE reservation_id=? AND state='reserved'",
+                    (reason, now, row["reservation_id"]),
+                )
+            else:
+                return self._transfer_view(row)
+            row = self._transfer_row(conn, intent)
+            self._restrictive_audit(
+                conn, audit, self._transfer_audit(row), action="transfer_cancel",
+            )
+            return self._transfer_view(row)
+
+    def transfer_complete(
+        self, *, intent: Any, operation_id: Any, audit: AuditHook | None = None,
+    ) -> dict[str, Any]:
+        """Record Balance's capture operation for a CLAIMED transfer.
+
+        Bookkeeping only: authority was final at the claim, and the amount
+        keeps counting against the grant either way. Idempotent for the same
+        operation id; another operation id is a `conflict`.
+        """
+        intent = normalize_intent(intent)
+        digest = intent_digest(intent)
+        if not isinstance(operation_id, str) or not _TRANSFER_OPERATION_RE.fullmatch(operation_id):
+            raise InvalidAuthorityInput("operation_id is malformed")
+        with transaction(self.db) as conn:
+            row = self._transfer_row(conn, intent)
+            if row is None:
+                return self._transfer_outcome("unknown")
+            if row["intent_digest"] != digest:
+                return self._transfer_outcome("conflict")
+            if row["state"] == "completed" and row["operation_id"] != operation_id:
+                return self._transfer_outcome("conflict")
+            if row["state"] != "claimed":
+                return self._transfer_view(row)
+            conn.execute(
+                "UPDATE transfer_authorizations SET state='completed', operation_id=?, "
+                "closed_at=? WHERE reservation_id=? AND state='claimed'",
+                (operation_id, utc_now(), row["reservation_id"]),
+            )
+            row = self._transfer_row(conn, intent)
+            if audit is not None:
+                audit(conn, self._transfer_audit(row))
+            return self._transfer_view(row)
+
+    def transfer_limits(self, grant_id: str) -> dict[str, Any] | None:
+        """Exact limit and use of a transfer grant (owner tooling, tests)."""
+        grant = self.db.execute("SELECT * FROM grants WHERE grant_id=?", (grant_id,)).fetchone()
+        if grant is None:
+            return None
+        limit = self._transfer_grant_limit(self.db, grant)
+        if limit is None:
+            return None
+        committed = self._transfer_committed(self.db, grant_id)
+        return {
+            "grant_id": grant_id,
+            "asset_code": limit["asset_code"],
+            "max_total_subunits": limit["max_total_subunits"],
+            "committed_subunits": committed,
+            "remaining_subunits": max(0, limit["max_total_subunits"] - committed),
+            "max_invocations": grant["max_invocations"],
+            "invocations_used": grant["invocations_used"],
+        }
 
     # -- trusted commits ---------------------------------------------------
 

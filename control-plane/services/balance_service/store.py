@@ -85,6 +85,7 @@ from typing import Any
 from common.dbutil import connect, transaction, utc_now
 
 from . import outbox
+from .transfer_schema import RECONCILE_SCHEMA_STATEMENTS, TRANSFER_SCHEMA_STATEMENTS
 from .amounts import (
     DEFAULT_PRECISION,
     SQLITE_INT_MAX,
@@ -108,7 +109,9 @@ from .errors import (
     SupplyLimitExceeded,
 )
 
-SCHEMA_VERSION = 1
+#: 1: ledger, holds, outbox. 2: adds transfer_requests (transfer_schema.py).
+#: 3: adds transfer_reconcile_cursor (transfer_schema.py).
+SCHEMA_VERSION = 3
 
 KIND_AGENT = "agent"
 KIND_SYSTEM = "system"
@@ -509,13 +512,23 @@ class BalanceStore:
                 raise SchemaError(f"unsupported balance schema version {version}")
             if version == SCHEMA_VERSION:
                 return
-            existing = conn.execute(
-                "SELECT COUNT(*) FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'"
-            ).fetchone()[0]
-            if existing:
-                raise SchemaError("unversioned database already contains objects")
-            for statement in SCHEMA_STATEMENTS + outbox.OUTBOX_SCHEMA_STATEMENTS:
-                conn.execute(statement)
+            if version == 0:
+                existing = conn.execute(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'"
+                ).fetchone()[0]
+                if existing:
+                    raise SchemaError("unversioned database already contains objects")
+                for statement in SCHEMA_STATEMENTS + outbox.OUTBOX_SCHEMA_STATEMENTS:
+                    conn.execute(statement)
+            # Version 2 (additive): durable internal transfer requests. No
+            # existing row changes; version 1 data is kept as it is.
+            if version < 2:
+                for statement in TRANSFER_SCHEMA_STATEMENTS:
+                    conn.execute(statement)
+            # Version 3 (additive): the bounded reconciliation cursor.
+            if version < 3:
+                for statement in RECONCILE_SCHEMA_STATEMENTS:
+                    conn.execute(statement)
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
     # -- lookups -------------------------------------------------------------
@@ -671,20 +684,38 @@ class BalanceStore:
         same id cannot both post."""
         self._require_writable()
         request_id = _check_id(request_id, "request_id")
-        digest = _digest(op_type, {**body, "actor": caller.acting})
         with transaction(self.db) as conn:
-            prior = conn.execute(
-                "SELECT request_digest, receipt FROM operations "
-                "WHERE initiator = ? AND request_id = ?",
-                (caller.principal, request_id),
-            ).fetchone()
-            if prior is not None:
-                if prior["request_digest"] != digest:
-                    raise IdempotencyConflict(
-                        "request_id was already used for a different request"
-                    )
-                return json.loads(prior["receipt"])
-            return apply(conn, request_id, digest)
+            return self._run_in(conn, caller, op_type, request_id, body, apply)
+
+    def _run_in(
+        self,
+        conn: sqlite3.Connection,
+        caller: TrustedCaller,
+        op_type: str,
+        request_id: str,
+        body: dict[str, Any],
+        apply: Callable[[sqlite3.Connection, str, str], dict[str, Any]],
+    ) -> dict[str, Any]:
+        """`_run` inside a write transaction the caller already holds, so a
+        caller (transfers.py) can commit its own state change atomically with
+        the operation. Same replay rules."""
+        self._require_writable()
+        if not conn.in_transaction:
+            raise LedgerInvariantError("operations must run inside a write transaction")
+        request_id = _check_id(request_id, "request_id")
+        digest = _digest(op_type, {**body, "actor": caller.acting})
+        prior = conn.execute(
+            "SELECT request_digest, receipt FROM operations "
+            "WHERE initiator = ? AND request_id = ?",
+            (caller.principal, request_id),
+        ).fetchone()
+        if prior is not None:
+            if prior["request_digest"] != digest:
+                raise IdempotencyConflict(
+                    "request_id was already used for a different request"
+                )
+            return json.loads(prior["receipt"])
+        return apply(conn, request_id, digest)
 
     def _commit_operation(
         self,
@@ -948,6 +979,24 @@ class BalanceStore:
     ) -> dict[str, Any]:
         """Reserve available funds for a later single capture to a fixed
         payee. Moves no money; raises the payer's held amount."""
+        return self._run(caller, *self._hold_plan(
+            caller, request_id, from_account_id=from_account_id,
+            payee_account_id=payee_account_id, amount=amount, category=category, refs=refs,
+        ))
+
+    def _hold_plan(
+        self,
+        caller: TrustedCaller,
+        request_id: str,
+        *,
+        from_account_id: str,
+        payee_account_id: str,
+        amount: int,
+        category: str = "hold",
+        refs: dict[str, str] | None = None,
+    ) -> tuple[str, str, dict[str, Any], Callable[[sqlite3.Connection, str, str], dict[str, Any]]]:
+        """Validated (op_type, request_id, body, apply) of a hold, for _run
+        or _run_in."""
         if not isinstance(caller, TrustedCaller):
             raise NotAuthorized("a TrustedCaller context is required")
         from_account_id = _check_id(from_account_id, "from_account_id")
@@ -983,7 +1032,7 @@ class BalanceStore:
                 hold_id=hold_id, held_changes={from_account_id: amount}, after=insert_hold,
             )
 
-        return self._run(caller, OP_HOLD, request_id, body, apply)
+        return OP_HOLD, request_id, body, apply
 
     def _open_hold_for(
         self, conn: sqlite3.Connection, caller: TrustedCaller, hold_id: str
@@ -1015,6 +1064,20 @@ class BalanceStore:
         """Single capture of 0 < amount <= hold amount to the hold's payee.
         The uncaptured remainder is released in the same operation. Terminal.
         `refs` can carry e.g. a result reference of a future purchase."""
+        return self._run(caller, *self._capture_plan(
+            caller, request_id, hold_id=hold_id, amount=amount, category=category, refs=refs,
+        ))
+
+    def _capture_plan(
+        self,
+        caller: TrustedCaller,
+        request_id: str,
+        *,
+        hold_id: str,
+        amount: int,
+        category: str | None = None,
+        refs: dict[str, str] | None = None,
+    ) -> tuple[str, str, dict[str, Any], Callable[[sqlite3.Connection, str, str], dict[str, Any]]]:
         if not isinstance(caller, TrustedCaller):
             raise NotAuthorized("a TrustedCaller context is required")
         hold_id = _check_id(hold_id, "hold_id")
@@ -1053,7 +1116,7 @@ class BalanceStore:
                 after=close_hold,
             )
 
-        return self._run(caller, OP_CAPTURE, request_id, body, apply)
+        return OP_CAPTURE, request_id, body, apply
 
     def void(
         self,
@@ -1065,6 +1128,19 @@ class BalanceStore:
         refs: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """Release the whole hold without capturing anything. Terminal."""
+        return self._run(caller, *self._void_plan(
+            caller, request_id, hold_id=hold_id, category=category, refs=refs,
+        ))
+
+    def _void_plan(
+        self,
+        caller: TrustedCaller,
+        request_id: str,
+        *,
+        hold_id: str,
+        category: str | None = None,
+        refs: dict[str, str] | None = None,
+    ) -> tuple[str, str, dict[str, Any], Callable[[sqlite3.Connection, str, str], dict[str, Any]]]:
         if not isinstance(caller, TrustedCaller):
             raise NotAuthorized("a TrustedCaller context is required")
         hold_id = _check_id(hold_id, "hold_id")
@@ -1096,7 +1172,7 @@ class BalanceStore:
                 after=close_hold,
             )
 
-        return self._run(caller, OP_VOID, request_id, body, apply)
+        return OP_VOID, request_id, body, apply
 
     def compensate(
         self,

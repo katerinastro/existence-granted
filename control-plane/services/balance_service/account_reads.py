@@ -326,6 +326,33 @@ class BalanceAccountReads:
         return self.operation(verified, args.get("operation_id"))
 
 
+def check_caller_roles(config: Config, caller_roles: Iterable[Role], *, interface: str) -> set[int]:
+    """The uids of the explicitly named internal caller role(s) of a Balance
+    interface, or ConfigError. Every role must be configured and must not be
+    Balance itself; in production each role's uid must be exclusive to it."""
+    roles = tuple(caller_roles)
+    if not roles:
+        raise ConfigError(f"name the internal caller role(s) of the Balance {interface} interface")
+    for role in roles:
+        if not isinstance(role, Role):
+            raise ConfigError(f"not a service role: {role!r}")
+        if role is Role.BALANCE:
+            raise ConfigError(
+                f"the Balance service cannot be a caller of its own {interface} interface"
+            )
+        if not config.has_role(role):
+            raise ConfigError(f"caller role {role.value} has no configured service user")
+        if config.is_production:
+            uid = config.uid(role)
+            others = sorted(r.value for r in config.roles_of_uid(uid) if r is not role)
+            if others:
+                raise ConfigError(
+                    f"Refusing the Balance {interface} interface in production: caller role "
+                    f"{role.value} uid {uid} is shared with {', '.join(others)}"
+                )
+    return config.uids(*roles)
+
+
 def build_read_server(
     reads: BalanceAccountReads,
     socket_path: str | Path,
@@ -340,26 +367,8 @@ def build_read_server(
     production each caller role's uid must also be exclusive to that role
     (shared with no other role, the Balance reader included), so the kernel
     uid identifies exactly the caller that was authorized."""
-    roles = tuple(caller_roles)
-    if not roles:
-        raise ConfigError("name the internal caller role(s) of the Balance read interface")
     config = reads.config
-    for role in roles:
-        if not isinstance(role, Role):
-            raise ConfigError(f"not a service role: {role!r}")
-        if role is Role.BALANCE:
-            raise ConfigError("the Balance service cannot be a caller of its own read interface")
-        if not config.has_role(role):
-            raise ConfigError(f"caller role {role.value} has no configured service user")
-        if config.is_production:
-            uid = config.uid(role)
-            others = sorted(r.value for r in config.roles_of_uid(uid) if r is not role)
-            if others:
-                raise ConfigError(
-                    f"Refusing the Balance read interface in production: caller role "
-                    f"{role.value} uid {uid} is shared with {', '.join(others)}"
-                )
-    uids = config.uids(*roles)
+    uids = check_caller_roles(config, caller_roles, interface="read")
     handlers = {
         "account_balance": reads.account_balance,
         "account_receipt": reads.account_receipt,
