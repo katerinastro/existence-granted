@@ -41,6 +41,7 @@ from common.transfer_intent import intent_digest
 from services.auth_service.accounts import create_account, create_execution
 from services.auth_service.service import AuthService
 from services.auth_service.store import RESERVATION_TTL_SECONDS
+from services.balance_service.metered_schema import METERED_TABLES
 from services.balance_service.store import (
     CAP_ISSUE,
     CAP_SETUP,
@@ -1329,6 +1330,8 @@ def test_version_2_balance_database_gains_the_reconcile_cursor(tmp_path):
     store = BalanceStore(path)
     store.define_asset(ADMIN, ASSET)
     with transaction(store.db) as conn:
+        for table in METERED_TABLES:
+            conn.execute(f"DROP TABLE {table}")  # version 5
         for table in ("purchase_reconcile_cursor", "purchase_requests", "purchase_offers"):
             conn.execute(f"DROP TABLE {table}")  # version 4
         conn.execute("DROP TABLE transfer_reconcile_cursor")
@@ -1471,6 +1474,8 @@ def test_version_1_balance_database_gains_transfers(tmp_path):
         conn.execute("DROP INDEX ix_transfer_requests_state")
         conn.execute("DROP TABLE transfer_requests")
         conn.execute("DROP TABLE transfer_reconcile_cursor")
+        for table in METERED_TABLES:
+            conn.execute(f"DROP TABLE {table}")  # version 5
         for table in ("purchase_reconcile_cursor", "purchase_requests", "purchase_offers"):
             conn.execute(f"DROP TABLE {table}")  # version 4
         conn.execute("PRAGMA user_version = 1")

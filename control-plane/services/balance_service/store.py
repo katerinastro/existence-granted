@@ -85,6 +85,7 @@ from typing import Any
 from common.dbutil import connect, transaction, utc_now
 
 from . import outbox
+from .metered_schema import METERED_SCHEMA_STATEMENTS
 from .purchase_schema import PURCHASE_SCHEMA_STATEMENTS
 from .transfer_schema import RECONCILE_SCHEMA_STATEMENTS, TRANSFER_SCHEMA_STATEMENTS
 from .amounts import (
@@ -114,7 +115,9 @@ from .errors import (
 #: 3: adds transfer_reconcile_cursor (transfer_schema.py).
 #: 4: adds purchase_offers, purchase_requests and purchase_reconcile_cursor
 #: (purchase_schema.py).
-SCHEMA_VERSION = 4
+#: 5: adds metered_quotes, metered_requests, metered_incidents and
+#: metered_reconcile_cursor (metered_schema.py).
+SCHEMA_VERSION = 5
 
 KIND_AGENT = "agent"
 KIND_SYSTEM = "system"
@@ -536,6 +539,11 @@ class BalanceStore:
             # changes. All of it commits with the version, or none of it.
             if version < 4:
                 for statement in PURCHASE_SCHEMA_STATEMENTS:
+                    conn.execute(statement)
+            # Version 5 (additive): metered activity settlement. No existing
+            # row changes. All of it commits with the version, or none of it.
+            if version < 5:
+                for statement in METERED_SCHEMA_STATEMENTS:
                     conn.execute(statement)
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 

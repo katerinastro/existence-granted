@@ -442,6 +442,64 @@ tables, request ids and audit events.
   the audit-gap fallback. Payloads carry identifiers, the
   service id and state; never prices, wallets or assets.
 
+### Metered activity authorization (opt-in)
+
+Off by default. When `service_users.balance` is set and
+`balance.account_metered` is the boolean `true` (see
+[Balance & Transactions](balance-and-transactions.md),
+"Metered activity settlement"). Separate from transfers and
+purchases in every respect: capability, grants, limit and
+authorization tables (`metered_grant_limits`,
+`metered_authorizations`, in `metered_authority.py`),
+request ids and audit events.
+
+- The owner's `issue_token` accepts the `balance_metered`
+  capability (prefix `cpbmt_`), bound to an account and
+  execution, never minted by `/token/refresh`. No other
+  token is accepted for metered work, and a metered token
+  is accepted for nothing else. No token or grant is issued
+  automatically.
+- The owner's `create_grant` accepts
+  `capability: balance_metered` with `asset_code`,
+  `service_id` and `max_total_subunits` (all required; an
+  exact lifetime limit in integer subunits), plus optional
+  `max_invocations` and `expires_in_days`. A USD ceiling,
+  delegation and a scope are refused, `delegate_grant`
+  refuses metered grants, and any other metered grant form
+  is refused at use (`unsupported_grant`). The legacy
+  `usage_reserve` path refuses `balance_metered` outright:
+  legacy floating-point USD budgets are never read as, or
+  converted into, metered monetary authority.
+- **Monetary limit.** A `reserved` or `claimed` activity
+  counts its full authorized maximum; a `settled` one counts
+  only the amount actually charged (the unused remainder is
+  released); `cancelled` and `denied` count nothing. A
+  verified cost above the maximum is never counted or
+  charged beyond the maximum; Balance records the
+  difference as a system-side incident.
+- **Invocation limit.** One invocation is consumed per
+  successful reservation and never returned, also at zero
+  cost: `max_invocations` bounds authorized attempts.
+- The Balance uid may introspect `balance_metered` tokens
+  and call four verbs that exist only with the opt-in:
+  `metered_reserve` (authority for the maximum, before any
+  hold), `metered_claim` (the single-use ordering point,
+  before any dispatch; re-checks freeze, token binding and
+  grant), `metered_cancel` (only before the claim) and
+  `metered_settle` (records the capture or void and the
+  exact `charged_amount`, 0 to the maximum). A claimed
+  activity always ends `settled`, never `denied`: dispatched
+  work is reconciled on evidence without a fresh token. A
+  recorded charge is never changed (`conflict`). All verbs
+  are idempotent per (account, request id) and bound to the
+  metered intent digest.
+- Events `auth.metered_reserved` and `auth.metered_claimed`
+  are written with their change. `auth.metered_denied`,
+  `auth.metered_cancelled` and `auth.metered_settled` only
+  reduce authority and use the audit-gap fallback.
+  Payloads carry identifiers, the service id and state;
+  never amounts, costs, wallets or assets.
+
 ## Example
 
 Suppose Account A has permission to spend up to $100

@@ -24,8 +24,13 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from common.config import BALANCE_PURCHASE_CAPABILITY, BALANCE_TRANSFER_CAPABILITY
+from common.config import (
+    BALANCE_METERED_CAPABILITY,
+    BALANCE_PURCHASE_CAPABILITY,
+    BALANCE_TRANSFER_CAPABILITY,
+)
 from common.dbutil import connect, transaction, utc_now
+from common.metered_intent import metered_digest, normalize_metered_intent
 from common.purchase_intent import (
     SERVICE_ID_RE,
     normalize_purchase_intent,
@@ -33,6 +38,7 @@ from common.purchase_intent import (
 )
 from common.transfer_intent import ASSET_RE, intent_digest, normalize_intent
 from .accounts import SCHEMA_STATEMENTS, validate_credential_binding
+from .metered_authority import METERED_OPEN_STATES, ensure_metered_schema
 from .purchase_authority import PURCHASE_COMMITTED_STATES, ensure_purchase_schema
 from .transfer_authority import COMMITTED_STATES, ensure_transfer_schema
 from .authority_inputs import (
@@ -76,6 +82,8 @@ OPTIONAL_TOKEN_PREFIXES = {
     # common.config.BALANCE_PURCHASE_CAPABILITY; never valid for reads or
     # transfers.
     "balance_purchase": "cpbpu",
+    # common.config.BALANCE_METERED_CAPABILITY; valid for nothing else.
+    "balance_metered": "cpbmt",
 }
 
 #: Largest exact monetary transfer limit, in subunits (SQLite INTEGER).
@@ -97,11 +105,14 @@ RESERVATION_TTL_SECONDS = 900
 STANDING_CAPABILITIES = frozenset({"infer", "fetch", "cap", "pkg", "git"})
 
 #: Capabilities whose grants carry an exact subunit limit in their own table
-#: (transfer_grant_limits, purchase_grant_limits) and are used only by their
-#: own protocol (transfer_reserve, purchase_reserve). The legacy USD budget
-#: path (`reserve`, `_select_grant`) never reads, counts against or consumes
-#: them: a USD ceiling is not a monetary limit for these.
-EXACT_LIMIT_CAPABILITIES = frozenset({BALANCE_TRANSFER_CAPABILITY, BALANCE_PURCHASE_CAPABILITY})
+#: (transfer_grant_limits, purchase_grant_limits, metered_grant_limits) and
+#: are used only by their own protocol (transfer_reserve, purchase_reserve,
+#: metered_reserve). The legacy USD budget path (`reserve`, `_select_grant`)
+#: never reads, counts against or consumes them: a USD ceiling is not a
+#: monetary limit for these, and that path is no authority for them.
+EXACT_LIMIT_CAPABILITIES = frozenset({
+    BALANCE_TRANSFER_CAPABILITY, BALANCE_PURCHASE_CAPABILITY, BALANCE_METERED_CAPABILITY,
+})
 
 _TRANSFER_REASON_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 #: Balance operation ids (`op_` + hex) and any other Balance identifier.
@@ -431,6 +442,10 @@ class AuthStore:
             # purchase_authority.py). Additive and idempotent, like the
             # transfer tables; the schema version is unchanged.
             ensure_purchase_schema(conn)
+            # Metered activity authorization (opt-in; metered_authority.py).
+            # Additive and idempotent, like the purchase tables; the schema
+            # version is unchanged.
+            ensure_metered_schema(conn)
 
         with transaction(self.db) as conn:
             columns = {
@@ -1058,8 +1073,8 @@ class AuthStore:
             if not actor_account_id or not parent["delegatable"]:
                 raise ValueError("Delegation not permitted")
 
-            if parent["capability"] in (BALANCE_TRANSFER_CAPABILITY, BALANCE_PURCHASE_CAPABILITY):
-                # Delegated transfer or purchase authority is an unsupported grant form:
+            if parent["capability"] in EXACT_LIMIT_CAPABILITIES:
+                # Delegated transfer, purchase or metered authority is an unsupported grant form:
                 # its exact subunit limit would not carry over. Refused here,
                 # and refused again at reservation if such a row exists.
                 raise ValueError("Delegation not permitted")
@@ -2313,6 +2328,452 @@ class AuthStore:
         if limit is None:
             return None
         committed = self._purchase_committed(self.db, grant_id)
+        return {
+            "grant_id": grant_id,
+            "asset_code": limit["asset_code"],
+            "service_id": limit["service_id"],
+            "max_total_subunits": limit["max_total_subunits"],
+            "committed_subunits": committed,
+            "remaining_subunits": max(0, limit["max_total_subunits"] - committed),
+            "max_invocations": grant["max_invocations"],
+            "invocations_used": grant["invocations_used"],
+        }
+
+    # -- metered activity (opt-in; see metered_authority.py) ---------------
+    #
+    # Only reachable through AuthService when `balance.account_metered` is
+    # enabled, and then only from the Balance uid. Separate from transfers
+    # and purchases: own capability, grants, limits, rows and audit events.
+
+    def create_metered_grant(
+        self,
+        *,
+        account_id: str,
+        asset_code: str,
+        service_id: str,
+        max_total_subunits: int,
+        max_invocations: int | None = None,
+        expires_in_days: int | None = None,
+        created_by: str = "OWNER",
+        audit: AuditHook | None = None,
+    ) -> dict[str, Any]:
+        """Owner-created `balance_metered` grant for one account, one asset
+        and one service.
+
+        `max_total_subunits` is required: the lifetime most this grant may
+        ever have committed (open activities count their authorized maximum,
+        settled ones the amount actually charged). Never delegatable, no USD
+        ceiling, no scope. Invalid input raises InvalidAuthorityInput before
+        anything is written."""
+        if not isinstance(account_id, str) or not account_id:
+            raise InvalidAuthorityInput("account_id is required")
+        if not isinstance(asset_code, str) or not ASSET_RE.fullmatch(asset_code):
+            raise InvalidAuthorityInput("asset_code is malformed")
+        if not isinstance(service_id, str) or not SERVICE_ID_RE.fullmatch(service_id):
+            raise InvalidAuthorityInput("service_id is malformed")
+        if (
+            type(max_total_subunits) is not int
+            or not 0 < max_total_subunits <= TRANSFER_LIMIT_MAX
+        ):
+            raise InvalidAuthorityInput(
+                "max_total_subunits must be a positive integer number of subunits"
+            )
+        max_invocations = check_count(max_invocations, name="max_invocations", optional=True)
+        grant_id = f"grant_{secrets.token_hex(6)}"
+        now = datetime.now(timezone.utc)
+        expires = expiry_after_days(now, expires_in_days)
+        with transaction(self.db) as conn:
+            if conn.execute(
+                "SELECT 1 FROM accounts WHERE account_id=?", (account_id,)
+            ).fetchone() is None:
+                raise InvalidAuthorityInput("Unknown account")
+            conn.execute(
+                "INSERT INTO grants (grant_id, capability, scope, max_spend_usd, "
+                "max_invocations, created_at, expires_at, created_by, account_id, "
+                "delegatable, revocable) VALUES (?,?,'{}',NULL,?,?,?,?,?,0,1)",
+                (
+                    grant_id, BALANCE_METERED_CAPABILITY, max_invocations,
+                    now.isoformat(), expires, created_by, account_id,
+                ),
+            )
+            conn.execute(
+                "INSERT INTO metered_grant_limits (grant_id, asset_code, service_id, "
+                "max_total_subunits, created_at) VALUES (?,?,?,?,?)",
+                (grant_id, asset_code, service_id, max_total_subunits, now.isoformat()),
+            )
+            result = {
+                "grant_id": grant_id,
+                "account_id": account_id,
+                "capability": BALANCE_METERED_CAPABILITY,
+                "expires_at": expires,
+            }
+            if audit is not None:
+                audit(conn, dict(result))
+        return result
+
+    @staticmethod
+    def _metered_row(conn: sqlite3.Connection, intent: dict[str, Any]) -> sqlite3.Row | None:
+        return conn.execute(
+            "SELECT * FROM metered_authorizations WHERE account_id=? AND request_id=?",
+            (intent["account_id"], intent["request_id"]),
+        ).fetchone()
+
+    @staticmethod
+    def _metered_view(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "outcome": row["state"],
+            "reservation_id": row["reservation_id"],
+            "grant_id": row["grant_id"],
+            "reason": row["reason"],
+            "operation_id": row["operation_id"],
+            "charged_amount": row["charged_amount"],
+        }
+
+    @staticmethod
+    def _metered_outcome(outcome: str) -> dict[str, Any]:
+        """An answer with no authorization row behind it (`conflict`, `unknown`)."""
+        return {
+            "outcome": outcome, "reservation_id": None, "grant_id": None,
+            "reason": None, "operation_id": None, "charged_amount": None,
+        }
+
+    @staticmethod
+    def _metered_audit(row: sqlite3.Row) -> dict[str, Any]:
+        """Audit payload: identifiers and state only. No amount, cost, wallet
+        or asset, so authority events reveal no balance information."""
+        return {
+            "reservation_id": row["reservation_id"],
+            "account_id": row["account_id"],
+            "execution_id": row["execution_id"],
+            "request_id": row["request_id"],
+            "intent_digest": row["intent_digest"],
+            "service_id": row["service_id"],
+            "grant_id": row["grant_id"],
+            "state": row["state"],
+            "reason": row["reason"],
+        }
+
+    @staticmethod
+    def _metered_grant_limit(
+        conn: sqlite3.Connection, grant: sqlite3.Row
+    ) -> sqlite3.Row | None:
+        """The exact limit of a SUPPORTED metered grant, else None: created by
+        create_metered_grant, not delegated or delegatable, no legacy USD
+        ceiling, empty scope. Any other form is refused, never used with
+        some of its limits ignored."""
+        if grant["capability"] != BALANCE_METERED_CAPABILITY:
+            return None
+        if grant["parent_grant_id"] is not None or grant["delegatable"]:
+            return None
+        if grant["max_spend_usd"] is not None:
+            return None
+        try:
+            if json.loads(grant["scope"] or "{}") != {}:
+                return None
+        except ValueError:
+            return None
+        return conn.execute(
+            "SELECT * FROM metered_grant_limits WHERE grant_id=?", (grant["grant_id"],)
+        ).fetchone()
+
+    @staticmethod
+    def _metered_committed(conn: sqlite3.Connection, grant_id: str) -> int:
+        """Exact subunits committed under a grant (summed in Python): the
+        maximum of every open activity plus the charge of every settled one."""
+        placeholders = ",".join("?" for _ in METERED_OPEN_STATES)
+        total = 0
+        for row in conn.execute(
+            "SELECT max_amount FROM metered_authorizations "
+            f"WHERE grant_id=? AND state IN ({placeholders})",
+            (grant_id, *METERED_OPEN_STATES),
+        ):
+            total += row["max_amount"]
+        for row in conn.execute(
+            "SELECT charged_amount FROM metered_authorizations "
+            "WHERE grant_id=? AND state='settled'",
+            (grant_id,),
+        ):
+            total += row["charged_amount"]
+        return total
+
+    def _select_metered_grant(
+        self, conn: sqlite3.Connection, intent: dict[str, Any]
+    ) -> tuple[str | None, str | None]:
+        rows = conn.execute(
+            "SELECT * FROM grants WHERE capability=? AND account_id=? "
+            "AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?) "
+            "ORDER BY (expires_at IS NULL), expires_at ASC, created_at ASC",
+            (BALANCE_METERED_CAPABILITY, intent["account_id"], utc_now()),
+        ).fetchall()
+        unsupported = exhausted = False
+        for grant in rows:
+            limit = self._metered_grant_limit(conn, grant)
+            if limit is None:
+                unsupported = True
+                continue
+            if (limit["asset_code"], limit["service_id"]) != (
+                intent["asset_code"], intent["service_id"],
+            ):
+                continue
+            if (
+                grant["max_invocations"] is not None
+                and grant["invocations_used"] >= grant["max_invocations"]
+            ):
+                exhausted = True
+                continue
+            committed = self._metered_committed(conn, grant["grant_id"])
+            if committed + intent["max_amount"] > limit["max_total_subunits"]:
+                exhausted = True
+                continue
+            return grant["grant_id"], None
+        if exhausted:
+            return None, "grant_exhausted"
+        if unsupported:
+            return None, "unsupported_grant"
+        return None, "no_active_grant"
+
+    def _metered_grant_active(self, conn: sqlite3.Connection, row: sqlite3.Row) -> bool:
+        grant = conn.execute(
+            "SELECT * FROM grants WHERE grant_id=?", (row["grant_id"],)
+        ).fetchone()
+        if grant is None or grant["revoked_at"] is not None:
+            return False
+        if grant["expires_at"] is not None and grant["expires_at"] <= utc_now():
+            return False
+        if grant["account_id"] != row["account_id"]:
+            return False
+        limit = self._metered_grant_limit(conn, grant)
+        return limit is not None and (limit["asset_code"], limit["service_id"]) == (
+            row["asset_code"], row["service_id"],
+        )
+
+    def _insert_metered_row(
+        self, conn: sqlite3.Connection, intent: dict[str, Any], digest: str, *,
+        token_id: str | None, grant_id: str | None, state: str, reason: str | None,
+    ) -> sqlite3.Row:
+        now = utc_now()
+        closed = now if state in ("cancelled", "denied") else None
+        conn.execute(
+            "INSERT INTO metered_authorizations (reservation_id, account_id, request_id, "
+            "intent_digest, execution_id, payer_account_id, service_id, quote_id, "
+            "beneficiary_account_id, asset_code, max_amount, token_id, grant_id, state, "
+            "reason, created_at, closed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                f"mres_{secrets.token_hex(24)}", intent["account_id"], intent["request_id"],
+                digest, intent["execution_id"], intent["payer_account_id"],
+                intent["service_id"], intent["quote_id"], intent["beneficiary_account_id"],
+                intent["asset_code"], intent["max_amount"], token_id, grant_id, state,
+                reason, now, closed,
+            ),
+        )
+        return self._metered_row(conn, intent)
+
+    def metered_reserve(
+        self, *, intent: Any, token_id: Any,
+        audit: AuditHook | None = None,
+        denial_audit: AuditHook | None = None,
+    ) -> dict[str, Any]:
+        """Durably reserve metered authority for the authorized MAXIMUM of
+        one intent, before any hold.
+
+        Idempotent per (account_id, request_id): the same intent returns the
+        stored row whatever its state; another intent under the same id is a
+        `conflict`. A new reservation needs, in one write transaction: not
+        frozen, the token a valid `balance_metered` token of exactly this
+        account and execution, and a supported grant for this asset and
+        service with room for the maximum. A refusal is recorded as a
+        `denied` row (no grant, nothing consumed): the final answer for this
+        intent."""
+        intent = normalize_metered_intent(intent)
+        digest = metered_digest(intent)
+        if not isinstance(token_id, str) or not token_id:
+            raise InvalidAuthorityInput("token_id is required")
+        with transaction(self.db) as conn:
+            existing = self._metered_row(conn, intent)
+            if existing is not None:
+                if existing["intent_digest"] != digest:
+                    return self._metered_outcome("conflict")
+                return self._metered_view(existing)
+            grant_id: str | None = None
+            if self._frozen_under_lock(conn):
+                denial: str | None = "frozen"
+            elif not self._transfer_token_ok(
+                conn, token_id, intent["account_id"], intent["execution_id"],
+                capability=BALANCE_METERED_CAPABILITY,
+            ):
+                denial = "invalid_credential"
+            else:
+                grant_id, denial = self._select_metered_grant(conn, intent)
+            if denial is not None:
+                row = self._insert_metered_row(
+                    conn, intent, digest, token_id=token_id, grant_id=None,
+                    state="denied", reason=denial,
+                )
+                self._restrictive_audit(
+                    conn, denial_audit, self._metered_audit(row),
+                    action="metered_reserve_denied",
+                )
+                return self._metered_view(row)
+            row = self._insert_metered_row(
+                conn, intent, digest, token_id=token_id, grant_id=grant_id,
+                state="reserved", reason=None,
+            )
+            # Invocations are consumed at reservation and never returned.
+            conn.execute(
+                "UPDATE grants SET invocations_used = invocations_used + 1 WHERE grant_id = ?",
+                (grant_id,),
+            )
+            if audit is not None:
+                audit(conn, self._metered_audit(row))
+            return self._metered_view(row)
+
+    def metered_claim(
+        self, *, intent: Any,
+        audit: AuditHook | None = None,
+        denial_audit: AuditHook | None = None,
+    ) -> dict[str, Any]:
+        """The single-use authorization ordering point, after the maximum is
+        held and BEFORE any dispatch. For a `reserved` row, re-checks in one
+        write transaction: not frozen, the reserving token still valid and
+        bound, the grant still active and supported. Then `claimed` (work
+        may be dispatched; the activity always ends `settled`, never denied)
+        or `denied` (durable; the hold may be voided). Any other state is
+        returned unchanged."""
+        intent = normalize_metered_intent(intent)
+        digest = metered_digest(intent)
+        with transaction(self.db) as conn:
+            row = self._metered_row(conn, intent)
+            if row is None:
+                return self._metered_outcome("unknown")
+            if row["intent_digest"] != digest:
+                return self._metered_outcome("conflict")
+            if row["state"] != "reserved":
+                return self._metered_view(row)
+            reason = None
+            if self._frozen_under_lock(conn):
+                reason = "frozen"
+            elif not self._transfer_token_ok(
+                conn, row["token_id"], row["account_id"], row["execution_id"],
+                capability=BALANCE_METERED_CAPABILITY,
+            ):
+                reason = "invalid_credential"
+            elif not self._metered_grant_active(conn, row):
+                reason = "grant_inactive"
+            now = utc_now()
+            if reason is not None:
+                conn.execute(
+                    "UPDATE metered_authorizations SET state='denied', reason=?, closed_at=? "
+                    "WHERE reservation_id=? AND state='reserved'",
+                    (reason, now, row["reservation_id"]),
+                )
+                row = self._metered_row(conn, intent)
+                self._restrictive_audit(
+                    conn, denial_audit, self._metered_audit(row),
+                    action="metered_claim_denied",
+                )
+                return self._metered_view(row)
+            conn.execute(
+                "UPDATE metered_authorizations SET state='claimed', claimed_at=? "
+                "WHERE reservation_id=? AND state='reserved'",
+                (now, row["reservation_id"]),
+            )
+            row = self._metered_row(conn, intent)
+            if audit is not None:
+                audit(conn, self._metered_audit(row))
+            return self._metered_view(row)
+
+    def metered_cancel(
+        self, *, intent: Any, reason: Any, audit: AuditHook | None = None,
+    ) -> dict[str, Any]:
+        """Cancel an UNCLAIMED reservation, durably (`reserved` ->
+        `cancelled`; a tombstone for an id never seen). A claimed activity
+        is returned unchanged: it can only be settled."""
+        intent = normalize_metered_intent(intent)
+        digest = metered_digest(intent)
+        if not isinstance(reason, str) or not _TRANSFER_REASON_RE.fullmatch(reason):
+            raise InvalidAuthorityInput("reason must be a short lowercase code")
+        with transaction(self.db) as conn:
+            row = self._metered_row(conn, intent)
+            if row is None:
+                row = self._insert_metered_row(
+                    conn, intent, digest, token_id=None, grant_id=None,
+                    state="cancelled", reason=reason,
+                )
+            elif row["intent_digest"] != digest:
+                return self._metered_outcome("conflict")
+            elif row["state"] == "reserved":
+                conn.execute(
+                    "UPDATE metered_authorizations SET state='cancelled', reason=?, "
+                    "closed_at=? WHERE reservation_id=? AND state='reserved'",
+                    (reason, utc_now(), row["reservation_id"]),
+                )
+                row = self._metered_row(conn, intent)
+            else:
+                return self._metered_view(row)
+            self._restrictive_audit(
+                conn, audit, self._metered_audit(row), action="metered_cancel",
+            )
+            return self._metered_view(row)
+
+    def metered_settle(
+        self, *, intent: Any, operation_id: Any, charged_amount: Any,
+        audit: AuditHook | None = None,
+    ) -> dict[str, Any]:
+        """Record Balance's settlement of a CLAIMED activity: the capture (a
+        positive charge) or void (zero) operation and the exact amount
+        charged, 0 .. max_amount. From then on only the charge counts
+        against the grant; the unused remainder is released. The invocation
+        stays consumed.
+
+        Bookkeeping: the funds were decided by Balance on the service's
+        verified cost evidence. Idempotent for the same operation and
+        amount; anything else for a settled row is a `conflict` (a recorded
+        charge is never changed). Never grants anything."""
+        intent = normalize_metered_intent(intent)
+        digest = metered_digest(intent)
+        if not isinstance(operation_id, str) or not _TRANSFER_OPERATION_RE.fullmatch(operation_id):
+            raise InvalidAuthorityInput("operation_id is malformed")
+        if (
+            type(charged_amount) is not int
+            or not 0 <= charged_amount <= intent["max_amount"]
+        ):
+            raise InvalidAuthorityInput(
+                "charged_amount must be an integer from 0 to the authorized maximum"
+            )
+        with transaction(self.db) as conn:
+            row = self._metered_row(conn, intent)
+            if row is None:
+                return self._metered_outcome("unknown")
+            if row["intent_digest"] != digest:
+                return self._metered_outcome("conflict")
+            if row["state"] == "settled":
+                if (row["operation_id"], row["charged_amount"]) != (operation_id, charged_amount):
+                    return self._metered_outcome("conflict")
+                return self._metered_view(row)
+            if row["state"] != "claimed":
+                return self._metered_view(row)
+            conn.execute(
+                "UPDATE metered_authorizations SET state='settled', operation_id=?, "
+                "charged_amount=?, closed_at=? WHERE reservation_id=? AND state='claimed'",
+                (operation_id, charged_amount, utc_now(), row["reservation_id"]),
+            )
+            row = self._metered_row(conn, intent)
+            # Settlement only ever reduces committed authority: recorded even
+            # if its audit event cannot be written (an explicit gap instead).
+            self._restrictive_audit(
+                conn, audit, self._metered_audit(row), action="metered_settle",
+            )
+            return self._metered_view(row)
+
+    def metered_limits(self, grant_id: str) -> dict[str, Any] | None:
+        """Exact limit and use of a metered grant (owner tooling, tests)."""
+        grant = self.db.execute("SELECT * FROM grants WHERE grant_id=?", (grant_id,)).fetchone()
+        if grant is None:
+            return None
+        limit = self._metered_grant_limit(self.db, grant)
+        if limit is None:
+            return None
+        committed = self._metered_committed(self.db, grant_id)
         return {
             "grant_id": grant_id,
             "asset_code": limit["asset_code"],

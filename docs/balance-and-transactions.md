@@ -930,6 +930,264 @@ its schema version (7) is unchanged.
   reconciliation, provisioning of the Balance user, owner
   approval of activation, and actual pricing policy.
 
+### Metered activity settlement (opt-in)
+
+`metered.py` charges an account for resource consumption
+(inference and other metered work) at the **verified cost
+actually incurred**, up to an authorized maximum, from one
+of its own agent wallets to a trusted metering service's
+beneficiary wallet. It reuses this ledger (hold, single
+partial capture, void, receipts, events), Auth identity and
+grants, the durable request state and bounded
+reconciliation of transfers and purchases, and the
+transactional outbox. It is not a second ledger. It is
+internal (unix socket, explicitly named caller roles), off
+by default, and nothing in the repository starts it. Auth's
+half is `auth_service/metered_authority.py` and
+`AuthStore.metered_*`; the synthetic metering service is
+`services/synthetic_service/metering.py`.
+
+**How it differs from purchases.** A purchase is priced on
+success. Here the action outcome is **not** cost evidence:
+a failed action may have consumed resources and is charged
+for them; a successful one may cost zero. Only the metering
+service's usage evidence decides the charge.
+
+**Who decides what.**
+
+- Auth: identity, permission and limits. A
+  `balance_metered` token (prefix `cpbmt_`) and a metered
+  grant for this asset **and service** with room for the
+  authorized **maximum** (see Account & Authority). Read,
+  transfer and purchase tokens and grants, and the legacy
+  USD reservation path, never authorize metered work.
+- Balance: funds. The paying wallet must be the account's
+  own `agent` wallet with the maximum available.
+- The trusted metering service: dispatch and cost evidence.
+  The agent supplies no cost, maximum, asset, service or
+  beneficiary.
+
+**Quotes.** The maximum cost, asset, service and
+beneficiary come only from a quote in `metered_quotes`,
+registered for the metering service by an explicit setup
+caller (`define_quote`, `setup` capability). The
+beneficiary must be a `system` wallet of that asset owned
+by the service. Quotes are immutable; `retire_quote` stops
+new activity under one. The service checks every dispatch
+against its own quote configuration and refuses (not
+dispatched, zero cost) one it does not honour. Quotes move
+no money. Real provider price tables and currency
+conversion are later integration decisions.
+
+**Intent.** The payer sends only `request_id`,
+`from_account_id`, `quote_id` and `request_ref`; anything
+else is `bad_request`. The request id is scoped to the
+verified account and bound by a digest
+(`common/metered_intent.py`) to account, execution, wallet,
+service, quote, request reference, asset, maximum and
+beneficiary, plus the metered capability, so it never
+equals a transfer or purchase digest. The dispatch
+reference (`dispatch_id`) is derived from the digest. Ledger
+request ids are `metered:<id>:hold|capture|void`, category
+`metered`.
+
+**Protocol.** No network wait inside a SQLite transaction:
+
+| Step | Where | Effect |
+|---|---|---|
+| 1 | Balance | Record the intent (`reserving`) after the wallet, funds and gate pre-checks. |
+| 2 | Auth `metered_reserve` | Authority for the maximum, before any hold. → `reserved` or `denied`. |
+| 3 | Balance | Hold the maximum for the beneficiary (`held`). |
+| 4 | Auth `metered_claim` | **The ordering point.** Single use; re-checks freeze, token binding and grant. → `claimed`, or `denied` (hold voided). |
+| 5 | Balance + service | In ONE transaction: gate check and `claimed` → `dispatching`. Only then is `dispatch` called, **once**. Later attempts only call `status`. A closed gate instead settles at zero (not dispatched). |
+| 6 | Balance | Settle on correlated evidence, in one transaction with the capture or void and any incident (`settled`). |
+| 7 | Auth `metered_settle` | Records the exact charge; the rest of the maximum is released from the grant. |
+
+**Outcomes.**
+
+| Evidence | Effect |
+|---|---|
+| Not dispatched (service refused before work, or its durable tombstone for an id it never received) | Definitive zero: hold voided, `settlement_basis = not_dispatched`. |
+| Dispatched, cost unknown (`running`, timeout, lost reply, no telemetry, uncorrelated answer) | Nothing changes. The hold stays. Never released on a timeout. |
+| Final verified cost C ≤ maximum (zero allowed) | Charge exactly C: one partial capture that releases the rest of the hold; C = 0 voids it. |
+| Final verified cost C > maximum (overrun) | Charge exactly the held maximum. Record the unfunded C − maximum in full as an `overrun` incident. |
+| Correlated but malformed or ambiguous evidence | Nothing applied; `ambiguous_evidence` incident. |
+
+The settled record binds the final statement's id, its
+digest (`evidence_digest`), the verified `actual_cost`, the
+`charged_amount` and the `action_outcome`. Triggers keep it
+immutable. A replay, a duplicate submission or the same
+evidence again never charges twice: there is one capture
+request id per activity, and settlement only happens from
+`dispatching`.
+
+**Dispatch contract** (service side, implemented by the
+synthetic service):
+
+- `dispatch(d)` is idempotent per `dispatch_id`; the same
+  id with a different request is `conflict`. A refusal is
+  recorded as `not_dispatched` before any work. Otherwise
+  `running` is recorded durably **before** work. The cost
+  is known only from a `final` cost statement (exact
+  integer, zero allowed, plus the action outcome) recorded
+  when telemetry arrives. Later telemetry is appended as
+  `amendment` statements, never replacing the final one.
+- `status(d)` answers from the record. For an id it has
+  never seen, it first records a durable `not_dispatched`
+  tombstone (`never_received`), so a delayed dispatch
+  arriving later is refused, not run. That is why "not
+  dispatched" is safe to act on, and why the coordinator
+  never calls `dispatch` twice.
+- Every answer carries `dispatch_id` and `dispatch_digest`
+  and must have exactly the fields of its outcome
+  (`not_dispatched`: `reason`; `running`: nothing more;
+  `final`: `statements`, exactly one `final` first).
+- Triggers in the service store enforce: created only as
+  `running` or `not_dispatched`; only `running` → `metered`,
+  with a final statement already stored; one final
+  statement per dispatch; amendments only after it;
+  nothing updated or deleted.
+
+**Overruns and the gate.** An overrun never creates agent
+debt, credit, a negative balance, new issuance, a
+subsidy or any posting beyond the authorized hold. The
+agent pays the held maximum. The full verified cost, the
+amount charged and the unfunded difference are recorded in
+`metered_incidents`, and the capture's refs name the
+incident. Any **open** incident of a service (overrun,
+conflicting, additional or ambiguous evidence) closes that
+service's metered gate for **every** account and quote:
+
+- new intents are refused (`service_gated`, nothing
+  recorded);
+- held, unclaimed activity is cancelled (`service_gated`);
+- claimed but not yet dispatched activity settles at zero
+  as not dispatched (`service_gated`), with no call to the
+  service;
+- already dispatched activity continues to settle on its
+  evidence.
+
+The gate opens only when an owner resolves every open
+incident of the service with `resolve_incident` (`correct`
+capability, a short resolution code). Resolution records the
+decision only: it posts nothing, changes no charge and keeps
+the evidence. Any remedy, such as a referenced compensation
+or provider follow-up, is a separate explicit act. Payers
+cannot read or resolve incidents; `list_incidents` needs the
+`correct` or `system` capability.
+
+**Late and conflicting evidence.** `review_evidence(limit)`
+re-reads the service's answer for settled activity in
+bounded, rotating batches (own durable cursor). Additional
+statements become `additional_evidence` incidents (one per
+statement). A final statement or outcome that differs from
+the settled one becomes `conflicting_evidence` (one per
+distinct answer). Nothing is charged again and the original
+receipt is never overwritten. Amendments already present at
+settlement are flagged the same way. An answer that cannot
+be attributed to the dispatch (wrong id or digest) is only
+logged, never applied.
+
+**Accounting.** Three amounts are kept apart:
+
+- `actual_cost`: the verified cost incurred (from evidence);
+- `charged_amount`: what the agent paid, `min(actual_cost,
+  maximum)`, the only amount posted;
+- the system-side discrepancy, `actual_cost −
+  charged_amount` (> 0 only on an overrun), recorded in the
+  incident and never posted.
+
+Conservation holds: agent plus system balances always equal
+the issued supply.
+
+**Freeze and revocation.** A freeze or revocation committed
+before the claim denies it: the hold is voided and nothing
+is dispatched. Activity claimed before a freeze is settled
+on its evidence by `reconcile()`, which needs no token.
+
+**Verbs** (`build_metered_server`; `token`, `source_ip`,
+plus):
+
+| Verb | Arguments | Effect |
+|---|---|---|
+| `metered_submit` | `request_id`, `from_account_id`, `quote_id`, `request_ref` | Start or continue; returns its state |
+| `metered_status` | `request_id` | Current state (read-only, free) |
+| `metered_cancel` | `request_id` | Cancel if not yet claimed |
+| `metered_receipt` | `request_id` | Settlement receipt and its ledger operation (free; `not_settled` before) |
+
+The answer has `request_id`, `state`, `final`, the wallet
+ids, `service_id`, `quote_id`, `request_ref`, `asset_code`,
+`precision`, `max_amount`, `settlement_basis`,
+`actual_cost`, `charged_amount`, `released_amount`,
+`uncharged_cost`, `action_outcome`, `under_review` (an
+incident exists for it; no detail), `reason`, `hold_id`,
+`operation_id` and `void_operation_id`. Never the account,
+execution, token, reservation, grant, digests, dispatch
+reference or incident details. Other accounts' activity
+looks unknown (`not_found`). Errors as for purchases, plus
+`service_gated` and `not_settled`.
+
+**States** (`metered_requests`): `reserving` → `reserved` →
+`held` → `claimed` → `dispatching` → `settled`; `claimed` →
+`settled` (not dispatched); `reserving`/`held` → `denied`;
+`reserving`/`reserved`/`held` → `cancelling` → `cancelled`
+| `denied` | `claimed`. CHECK constraints tie the settlement
+columns together (charge = capped cost; positive charge ⇔
+capture; zero ⇔ void; cost above the maximum ⇔ overrun
+incident).
+
+**Recovery.** `reconcile(limit=...)` drives unresolved
+activity from durable state with a durable rotating cursor.
+Lost replies, outages and restarts are recovered by asking
+`status`; acknowledgments lost on the way to Auth are
+repeated. `verify_metered()` checks each record against its
+quote, the ledger and its incidents.
+
+**Enablement.**
+
+    service_users:
+      balance: <unix user the Balance process runs as>
+    balance:
+      account_metered: true
+
+The flag must be the boolean `true`; services must be
+registered explicitly (`services={service_id: service}`).
+Production uid rules are those of transfers. The shipped
+`control_plane.yaml` does not enable it.
+
+**Schema.** Balance schema version 5 adds `metered_quotes`,
+`metered_requests`, `metered_incidents` and
+`metered_reconcile_cursor`, migrated additively from
+versions 1 to 4 in one transaction with the version change
+(all or nothing). Older code refuses version 5. Auth adds
+`metered_grant_limits` and `metered_authorizations` with
+`CREATE TABLE IF NOT EXISTS` in one transaction, as for
+purchases; its schema version (7) is unchanged.
+
+**Limits and remaining gates.**
+
+- Synthetic metering service only, in-process, with a fixed
+  catalog of costs. No provider, price table, currency
+  conversion, inference Gateway integration, or callers of
+  the legacy USD inference budget are connected.
+- Activity whose cost evidence never arrives keeps its hold
+  indefinitely, by design (no timeout release, no hold
+  expiry). Operators must deliver telemetry, run
+  `reconcile()` and `review_evidence()`; nothing schedules
+  them.
+- Incidents are durable Balance rows. They are not Trusted
+  Log events (the `balance.*` allowlist is unchanged); only
+  the overrun capture's refs reach the log. Delivering
+  incident records needs a new, separately approved event
+  type. Answers that cannot be attributed to a dispatch are
+  only logged.
+- The gate is per service and conservative; there is no
+  finer scope and no owner RPC verb yet for listing or
+  resolving incidents (in-process functions only).
+- Deployment gates are unchanged: independent emergency
+  enforcement, provisioning, owner approval, real pricing
+  policy and database integrity checks.
+
 ### Future production provisioning (not done)
 
 Nothing below has been created or deployed. Before this
@@ -967,7 +1225,11 @@ capture is authorized by Auth first (see "Internal
 transfers"). For fixed-price purchases the same holds, and
 a capture additionally requires the registered service's
 durable confirmation of fulfillment (see "Fixed-price
-purchases"). For every other method, verified identity and
+purchases"). For metered activity, a capture additionally
+requires the registered metering service's correlated,
+verified cost evidence, and never exceeds the authorized
+hold (see "Metered activity settlement"). For every other
+method, verified identity and
 authorization must still come from a future service
 boundary.
 
@@ -989,9 +1251,10 @@ boundary.
   monetary records (Provenance must not get raw log
   access)
 - external revenue, provider overruns, real settlement
-- real paid-service endpoints, real fulfilment (only the
-  synthetic service exists), Provenance queries, real
-  billing, variable or metered pricing
+- real paid-service endpoints, real fulfilment or metering
+  (only the synthetic services exist), Provenance queries,
+  real billing, provider price tables (the opt-in metered
+  settlement above charges synthetic verified costs only)
 - currency conversion
 - hold expiry
 

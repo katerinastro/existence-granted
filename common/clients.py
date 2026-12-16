@@ -290,6 +290,17 @@ class AuthClient:
             raise ValueError(f"not a purchase verb: {verb!r}")
         return await self._rpc.call(verb, **args)
 
+    METERED_VERBS = frozenset({
+        "metered_reserve", "metered_claim", "metered_cancel", "metered_settle",
+    })
+
+    async def metered_call(self, verb: str, **args: Any) -> dict[str, Any]:
+        """One step of the metered activity protocol. As for purchases, a
+        failure is RAISED: the outcome is unknown, never a denial."""
+        if verb not in self.METERED_VERBS:
+            raise ValueError(f"not a metered verb: {verb!r}")
+        return await self._rpc.call(verb, **args)
+
     # -- owner verbs -----------------------------------------------------
     # These exist on the shared client for convenience, but calling them from a
     # service uid fails: authorisation is the auth service's peer-uid check, not
