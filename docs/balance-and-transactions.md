@@ -1,19 +1,21 @@
 # Balance & Transactions (Phase 1: local store)
 
 **Status: Phase 1 store, plus opt-in Trusted Log delivery,
-opt-in read-only account reads, and an opt-in internal
+opt-in read-only account reads, an opt-in internal
 account-to-account transfer bound to Account & Authority
-identity, permission and limits (synthetic integration
-only), awaiting test run and owner review (December 16,
-2026).** Not integrated with the Gateway. Not
+identity, permission and limits, and an opt-in fixed-price
+purchase from a trusted internal service (synthetic
+integration only), awaiting test run and owner review
+(December 16, 2026).** Not integrated with the Gateway. Not
 production-ready. Not deployed. Nothing enables or starts
-the transfer interface.
+the transfer or purchase interfaces.
 
 Code: `control-plane/services/balance_service/`.
 Tests: `tests/test_balance_store.py`,
 `tests/test_balance_log_integration.py`,
 `tests/test_balance_account_reads.py`,
-`tests/test_balance_transfers.py`.
+`tests/test_balance_transfers.py`,
+`tests/test_balance_purchases.py`.
 
 ## What exists
 
@@ -430,7 +432,10 @@ grant with `create_grant` (`capability: balance_transfer`,
   of any other form (written by another path) is refused at
   use (`unsupported_grant`), never used with a limit
   ignored. Legacy USD limits are never read as monetary
-  limits.
+  limits, and the legacy `usage_reserve` path refuses the
+  `balance_transfer` capability (`unsupported_grant`): it
+  never selects, counts against or consumes an invocation
+  of a transfer grant.
 - Invocations are consumed at reservation, as for other
   grants. Expiry and revocation bind.
 - There is no automatic entitlement, no standing transfer
@@ -606,7 +611,9 @@ read-only one.
 **Schema.** Balance schema version 2 adds
 `transfer_requests` (migrated additively from version 1);
 version 3 adds `transfer_reconcile_cursor` (migrated
-additively from version 1 or 2; no existing row changes).
+additively from version 1 or 2; no existing row changes);
+version 4 adds the purchase tables (see "Fixed-price
+purchases").
 Older code refuses to open a newer version, so the
 writable store and any read-only reader must run the same
 code. Auth adds `transfer_grant_limits` and
@@ -644,6 +651,285 @@ completions still require a grant.
   reconciliation, provisioning of the Balance user, owner
   approval of activation.
 
+### Fixed-price purchases (opt-in)
+
+`purchases.py` lets an account pay the exact,
+service-configured price of one offer to a trusted internal
+service, from one of its own agent wallets, for one
+fulfillment by that service. It reuses this ledger (hold,
+capture, void, receipts, events), Auth identity and grants,
+and the transfer protocol's durable, idempotent shape. It is
+not a second ledger. It is internal (unix socket, explicitly
+named caller roles), off by default, and nothing in the
+repository starts it. Auth's half is in
+`auth_service/purchase_authority.py` and `AuthStore`; the
+synthetic service is `services/synthetic_service/`.
+
+**Who decides what.**
+
+- Auth decides identity, permission and limits: a
+  `balance_purchase` token (prefix `cpbpu_`, owner-issued,
+  never minted by refresh) names the account and execution.
+  Read and transfer tokens are never accepted, and a
+  purchase token cannot read or transfer.
+- Balance alone decides funds: the paying wallet must be
+  an `agent` wallet owned by that account, with the price
+  available.
+- The service decides fulfillment and owns the result. The
+  coordinator never certifies content; it only records the
+  service's durable answer and its result reference.
+
+**Offers.** Price, asset, service and beneficiary come only
+from an offer in `purchase_offers`, written by an explicit
+setup caller (`define_offer`, `setup` capability), never
+from the payer. The beneficiary must be a `system` wallet
+of the offer's asset whose `owner_ref` is the service id, so
+a purchase can only pay the service it buys from. Offers are
+immutable; a new price is a new offer id. `retire_offer`
+stops new purchases under an offer; purchases already
+recorded under it continue. The service also checks each
+order against its own offer configuration and refuses (a
+confirmed failure, not charged) an offer it does not sell at
+that price. Offers write no ledger operation or event: they
+move no money.
+
+**Intent and purchase id.** The payer sends only
+`request_id` (the purchase id), `from_account_id`,
+`offer_id` and `request_ref` (an opaque reference to what is
+requested from the offer). Any other argument, such as an
+amount, price, recipient, asset or account, is refused
+(`bad_request`). The purchase id is scoped to the verified
+account and bound by a digest (`common/purchase_intent.py`)
+to the whole intent: account, execution, paying wallet,
+service, offer, request reference, asset, price and
+beneficiary. The digest includes the purchase capability,
+so it can never equal a transfer digest. The same id with
+anything changed is `conflict`. The fulfillment reference
+(`fulfillment_id`) is derived from the digest, so it is
+bound to the intent and stable across retries and restarts.
+
+**Separation from transfers.** There is a separate
+capability, grant type and limit table, separate Auth and
+Balance request tables, and separate Auth verbs and events.
+The ledger request ids have their own namespace
+(`purchase:<id>:hold|capture|void` vs `transfer:...`), and
+the operations their own category (`purchase`). The same id
+used for a transfer and a purchase gives two unrelated
+requests.
+
+**Protocol.** No network wait happens inside a SQLite
+transaction:
+
+| Step | Where | Effect |
+|---|---|---|
+| 1 | Balance | Record the intent (`reserving`) after the wallet and funds pre-check. |
+| 2 | Auth `purchase_reserve` | Durable authority reservation against a purchase grant for this asset **and service**, before any hold. → `reserved`, or `denied` (durable, final for the intent). |
+| 3 | Balance | Hold the price for the beneficiary (`held`). |
+| 4 | Auth `purchase_claim` | **The authorization ordering point.** Single-use. Re-checks freeze, the reserving token and binding, and the grant. → `claimed`, or `denied` (hold voided). Fulfillment may only begin after this. |
+| 5 | Service `fulfill` | Idempotent per fulfillment reference. Only a well-formed answer naming this purchase's `fulfillment_id` and `order_digest` is applied. A confirmed success with a durably stored result is applied by capturing the whole hold (`completed`, charged). A confirmed failure is applied by voiding the hold (`failed`, not charged). Anything else changes nothing. |
+| 6 | Auth `purchase_complete` / `purchase_release` | Bookkeeping: the price stays counted (charged), or is released from the grant (not charged). |
+
+**Fulfillment contract.** Service side, implemented by the
+synthetic service:
+
+- `fulfill(order)` durably records `started` before any
+  work. Only after the result is durably stored does it
+  record `succeeded` with a `result_ref`. A definitive
+  refusal is recorded as `failed` with a reason
+  (`unsupported_offer`, `unsupported_request`, `no_result`,
+  `interrupted`).
+- A repeated `fulfill` never redoes work: it answers from
+  the durable record. A `started` record without an outcome
+  answers `in_progress`.
+- After a crash, the service's own `recover()` resolves each
+  `started` record from durable evidence only. A stored
+  result means `succeeded`; no stored result means `failed`
+  (`interrupted`). The work is never attempted again.
+- `result(order)` returns the stored result of a succeeded
+  fulfillment, bound to the same order digest.
+- **Correlation.** Every `fulfill` and `result` answer about
+  a recorded fulfillment carries its `fulfillment_id` and
+  `order_digest` (`common/purchase_intent.py`, a SHA-256
+  over exactly the order fields). Before charging or
+  releasing anything, the coordinator re-derives the
+  fulfillment reference from the stored intent, recomputes
+  the order digest from its own record, and requires the
+  answer to have exactly the expected fields for its outcome
+  (`succeeded`: `result_ref`; `failed`: a well-formed
+  `reason`; `in_progress`: nothing more) with both
+  correlation values equal. The capture or void transaction
+  checks the fulfillment reference once more. A
+  `purchase_result` answer must likewise name this
+  fulfillment, order and settled `result_ref`. An answer
+  about another purchase, or a malformed one (missing or
+  extra fields, wrong types, unknown outcome, malformed
+  result reference or reason), is never applied: the
+  purchase stays unresolved, as for no answer. A record
+  whose fulfillment reference is not bound to its own
+  intent is never sent to the service.
+- **Durable results.** Triggers in the service's store, not
+  only its code, enforce that a fulfillment is recorded as
+  `started` first; a result is stored only for a `started`
+  fulfillment, under that fulfillment's id, one per
+  fulfillment; `succeeded` needs a stored result of that
+  same fulfillment; outcomes, identity and order digest are
+  final; and neither fulfillments nor results can be
+  modified or deleted. The guards are added with
+  `IF NOT EXISTS`, so an existing service database gains
+  them when it is next opened. The result is read by both
+  `result_ref` and `fulfillment_id`.
+
+**Ambiguity.** A timeout, lost reply, outage, `in_progress`,
+malformed or uncorrelated answer from the service (or a
+malformed answer from Auth) is not proof of anything. The
+record stays where it was and the hold stays held: nothing
+is charged and nothing is released.
+The step is asked again by a resubmission, a status-driven
+retry or `reconcile()`. Because the service answers from its
+own record, asking again never re-runs work.
+
+**Release semantics.**
+
+- Before the claim (`denied` or `cancelled`), the hold is
+  voided after Auth durably answered. The reservation stops
+  counting against the grant, and an invocation is consumed
+  only if a reservation was made.
+- After the claim, a confirmed failure leads to `failed`:
+  the hold is voided first (Balance's own decision, on the
+  service's durable evidence), then Auth `purchase_release`
+  frees the price from the grant. If that Auth call is lost,
+  the funds are already free and `reconcile()` repeats the
+  release. This is distinct from transfers, where a claim
+  always completes.
+- A charged purchase is never released, and a released one
+  is never charged. Auth answers `conflict` to either.
+- **Monetary vs invocation limits.** `max_total_subunits`
+  counts reserved, claimed and charged prices.
+  `max_invocations` counts reservations and is never given
+  back.
+
+**Freeze and revocation.** A freeze, or a revocation of the
+grant, the execution or the token, committed before the
+claim denies the claim. The hold is voided and the service
+is never called. A purchase claimed before a freeze is
+reconciled normally (fulfillment outcome, then capture or
+void). A freeze revokes every token, so status and result
+reads stop too until a new token is issued.
+
+**Paid result retrieval.** `purchase_result` returns the
+service's stored result (`result_ref` and content) only for
+a `completed` purchase. Before that it answers `not_settled`
+and fetches nothing. It is free and repeatable, and reads
+the service's durable store, so a lost response is recovered
+by asking again. `purchase_status` is free and read-only.
+The capture receipt (category `purchase`; references
+`purchase_request`, `offer`, `fulfillment`, `result`) is
+readable through account reads. Results are opaque
+synthetic references; nothing is delivered externally.
+
+**Verbs** (`build_purchase_server`; arguments `token`,
+`source_ip`, plus):
+
+| Verb | Arguments | Effect |
+|---|---|---|
+| `purchase_submit` | `request_id`, `from_account_id`, `offer_id`, `request_ref` | Start or continue a purchase; returns its state |
+| `purchase_status` | `request_id` | Current state (read-only, free) |
+| `purchase_cancel` | `request_id` | Cancel if not yet claimed |
+| `purchase_result` | `request_id` | The paid result, after settlement only (free) |
+
+The answer has `request_id`, `state`, `final`, `charged`,
+the paying and beneficiary wallet ids, `service_id`,
+`offer_id`, `request_ref`, `asset_code`, `precision`,
+`amount` (an exact integer), `reason`, `hold_id`,
+`operation_id` (capture), `void_operation_id` and
+`result_ref`. It never includes the account, execution,
+token, reservation, grant, digest, fulfillment reference or
+content. Errors: `unauthorized`, `auth_unavailable`,
+`not_found` (unknown, retired or unregistered-service offer;
+someone else's wallet or purchase; these cannot be told
+apart), `bad_request`, `conflict`, `insufficient_funds`
+(nothing recorded), `not_settled`, `service_unavailable`,
+`balance_unavailable`, `denied`.
+
+**States** (`purchase_requests`): `reserving` → `reserved` →
+`held` → `claimed` → `completed` | `failed`;
+`reserving`/`held` → `denied`;
+`reserving`/`reserved`/`held` → `cancelling` → `cancelled` |
+`denied` | `claimed`. Triggers allow only these transitions.
+They keep the intent and offer immutable, set links (hold,
+capture, void, result reference) once, and refuse deletion.
+`completed` requires a capture and a result reference;
+`failed` requires a void.
+
+**Recovery.** `reconcile(limit=...)` drives every unresolved
+purchase from durable state, with a durable rotating cursor
+(`purchase_reconcile_cursor`), exactly as for transfers. It
+needs no token: Auth re-checks the stored reservation's
+credential at the claim, so recovery never authorizes anew,
+and the service answers from its own record, so recovery
+never re-runs work. `verify_purchases()` checks each record
+against its offer and the ledger, and checks that its
+fulfillment reference is bound to its intent.
+
+**Enablement.** Off unless configured explicitly, for both
+the Balance process and Auth:
+
+    service_users:
+      balance: <unix user the Balance process runs as>
+    balance:
+      account_purchases: true
+
+The flag must be the boolean `true`. `BalancePurchases` also
+needs the trusted services registered explicitly
+(`services={service_id: service}`); an offer for a service
+that is not registered cannot be bought. The production uid
+rules are the same as for transfers. The shipped
+`control_plane.yaml` does not enable purchases, and no token
+or grant is issued automatically.
+
+**Schema.** Balance schema version 4 adds `purchase_offers`,
+`purchase_requests` and `purchase_reconcile_cursor`. It is
+migrated additively from versions 1 to 3, in one transaction
+with the version change: if any statement fails, nothing is
+created and the version stays as it was. Older code refuses
+to open version 4. Auth adds `purchase_grant_limits` and
+`purchase_authorizations` with `CREATE TABLE IF NOT EXISTS`;
+its schema version (7) is unchanged.
+
+**Limits of this step and remaining gates.**
+
+- Fixed prices only. Variable, metered or incurred costs,
+  inference or provider settlement, and the next step
+  (incurred-cost settlement) are not covered.
+- The only service is synthetic, in-process, with an
+  in-memory catalog. A real service needs its own process,
+  uid, socket client and durable store meeting the
+  fulfillment contract. Choosing it, and its trust, needs
+  separate approval.
+- A purchase whose fulfillment stays `in_progress` (the
+  service has not recovered) keeps its hold indefinitely.
+  There is no hold expiry and no timeout-based release, by
+  design. Operators must run the service's recovery and
+  `reconcile()`; nothing schedules either.
+- No refunds or compensation of a charged purchase through
+  this interface. No listing or history of an account's
+  purchases. No owner RPC verb reports purchase limits
+  (`AuthStore.purchase_limits` is in-process only).
+- Offers have no Trusted Log event. Retirement is recorded
+  only in the row.
+- The legacy `usage_reserve` path (`AuthStore.reserve`)
+  refuses both `balance_transfer` and `balance_purchase`
+  (`unsupported_grant`) before reading any grant, and its
+  grant selection refuses them again. It writes no
+  reservation and consumes no invocation for either; its
+  behaviour for every other capability is unchanged.
+- Development mode (one shared uid) shows the plumbing, not
+  isolation; uid rules are tested with synthetic uids.
+- Deployment gates are unchanged: independent emergency
+  enforcement (existence-granted issue #13), incurred-cost
+  reconciliation, provisioning of the Balance user, owner
+  approval of activation, and actual pricing policy.
+
 ### Future production provisioning (not done)
 
 Nothing below has been created or deployed. Before this
@@ -678,7 +964,10 @@ context is built from Auth-verified identity (see
 "Account-scoped reads"). For internal transfers, it is
 built from Auth-verified identity, and every hold and
 capture is authorized by Auth first (see "Internal
-transfers"). For every other method, verified identity and
+transfers"). For fixed-price purchases the same holds, and
+a capture additionally requires the registered service's
+durable confirmation of fulfillment (see "Fixed-price
+purchases"). For every other method, verified identity and
 authorization must still come from a future service
 boundary.
 
@@ -689,8 +978,10 @@ boundary.
   provisioned service users
 - any monetary operation through the Gateway, and any
   monetary operation through Auth other than the opt-in
-  internal transfer above: funding, settlement or paid
-  service APIs; spend grants other than transfer grants
+  internal transfer and fixed-price purchase above:
+  funding, incurred-cost or provider settlement, real paid
+  service APIs; spend grants other than transfer and
+  purchase grants
 - agent-facing or external endpoints for reads; choosing
   the internal caller of the read interface
 - an owner-facing status verb for delivery
@@ -698,8 +989,9 @@ boundary.
   monetary records (Provenance must not get raw log
   access)
 - external revenue, provider overruns, real settlement
-- paid-service endpoints, orders, fulfilment, Provenance
-  queries, real billing
+- real paid-service endpoints, real fulfilment (only the
+  synthetic service exists), Provenance queries, real
+  billing, variable or metered pricing
 - currency conversion
 - hold expiry
 
@@ -718,10 +1010,11 @@ boundary.
   server; listing an account's own wallets; and an
   owner-facing way to issue `balance_read` tokens to an
   execution.
-- **Generic paid services, cross-service monetary
-  coordination and external settlement** are later,
-  separately approved stages. Nothing here implies a
-  distributed transaction between Auth and Balance.
+- **Real paid services, incurred-cost settlement and
+  external settlement** are later, separately approved
+  stages. The fixed-price purchase protocol coordinates
+  Auth, Balance and one service through durable,
+  idempotent steps, not a distributed transaction.
 - **Trusted Log delivery in production.** The relay, the
   Balance producer role and the reserved `balance.`
   namespace exist in code and are tested with synthetic

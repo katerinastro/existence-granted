@@ -85,6 +85,7 @@ from typing import Any
 from common.dbutil import connect, transaction, utc_now
 
 from . import outbox
+from .purchase_schema import PURCHASE_SCHEMA_STATEMENTS
 from .transfer_schema import RECONCILE_SCHEMA_STATEMENTS, TRANSFER_SCHEMA_STATEMENTS
 from .amounts import (
     DEFAULT_PRECISION,
@@ -111,7 +112,9 @@ from .errors import (
 
 #: 1: ledger, holds, outbox. 2: adds transfer_requests (transfer_schema.py).
 #: 3: adds transfer_reconcile_cursor (transfer_schema.py).
-SCHEMA_VERSION = 3
+#: 4: adds purchase_offers, purchase_requests and purchase_reconcile_cursor
+#: (purchase_schema.py).
+SCHEMA_VERSION = 4
 
 KIND_AGENT = "agent"
 KIND_SYSTEM = "system"
@@ -528,6 +531,11 @@ class BalanceStore:
             # Version 3 (additive): the bounded reconciliation cursor.
             if version < 3:
                 for statement in RECONCILE_SCHEMA_STATEMENTS:
+                    conn.execute(statement)
+            # Version 4 (additive): fixed-price purchases. No existing row
+            # changes. All of it commits with the version, or none of it.
+            if version < 4:
+                for statement in PURCHASE_SCHEMA_STATEMENTS:
                     conn.execute(statement)
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
