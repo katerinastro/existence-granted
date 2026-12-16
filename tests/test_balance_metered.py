@@ -39,12 +39,21 @@ from common.config import (
     balance_account_metered_enabled,
 )
 from common.dbutil import transaction, utc_now
+from common.metered_incident_events import (
+    INCIDENT_EVENT_TYPES,
+    INCIDENT_KINDS,
+    INCIDENT_OPENED,
+    INCIDENT_RESOLVED,
+    InvalidIncidentEvent,
+    check_incident_event,
+)
 from common.metered_intent import (
     DISPATCH_FIELDS,
     InvalidMeteredIntent,
     check_statements,
     dispatch_digest,
     dispatch_id,
+    evidence_digest,
     metered_digest,
 )
 from common.purchase_intent import purchase_digest
@@ -52,7 +61,20 @@ from common.redact import PLACEHOLDER, default_redactor
 from common.sockrpc import CallContext, RpcClient, RpcError
 from services.auth_service.accounts import create_account, create_execution
 from services.auth_service.service import AuthService
-from services.balance_service.errors import InvalidRequest, NotAuthorized, SetupConflict
+from services.balance_service import outbox as balance_outbox
+from services.balance_service.delivery import (
+    REJECT_MALFORMED,
+    BalanceLogDelivery,
+    prepare_check,
+)
+from services.balance_service.errors import (
+    HoldNotOpen,
+    InvalidRequest,
+    NotAuthorized,
+    SchemaError,
+    SetupConflict,
+)
+from services.balance_service.metered_events import opened_event_id, resolved_event_id
 from services.balance_service.metered import (
     METERED_VERBS,
     BalanceMetered,
@@ -64,7 +86,11 @@ from services.balance_service.metered import (
     resolve_incident,
     retire_quote,
 )
-from services.balance_service.metered_schema import METERED_TABLES
+from services.balance_service.metered_schema import (
+    INCIDENT_KINDS as SCHEMA_INCIDENT_KINDS,
+    METERED_SCHEMA_STATEMENTS,
+    METERED_TABLES,
+)
 from services.balance_service.purchases import BalancePurchases
 from services.balance_service.store import (
     CAP_CORRECT,
@@ -76,7 +102,7 @@ from services.balance_service.store import (
     TrustedCaller,
 )
 from services.balance_service.transfers import BalanceTransfers
-from services.log_service.service import BALANCE_EVENT_TYPES
+from services.log_service.service import BALANCE_EVENT_TYPES, LogService
 from services.synthetic_service.metering import SyntheticMeteringService
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -946,9 +972,15 @@ async def test_overrun_charges_the_maximum_and_records_the_rest_as_an_incident(w
     assert (inc["kind"], inc["incident_id"], inc["service_id"], inc["state"]) == (
         "overrun", row["overrun_incident_id"], SVC, "open",
     )
-    # The verified cost is recorded in full, separately from the charge.
-    assert (inc["max_amount"], inc["actual_cost"], inc["charged_amount"],
-            inc["unfunded_amount"]) == (MAX, OVER, MAX, OVER - MAX)
+    # The verified cost is recorded in full, separately from the charge: the
+    # proposed charge (with the evidence) and the committed one (with its
+    # capture) are distinct columns.
+    assert (inc["max_amount"], inc["actual_cost"], inc["proposed_charge"],
+            inc["charged_amount"], inc["unfunded_amount"]) == (MAX, OVER, MAX, MAX, OVER - MAX)
+    assert inc["charge_operation_id"] == view["operation_id"]
+    assert (inc["statement_id"], inc["evidence_digest"]) == (
+        row["evidence_id"], row["evidence_digest"],
+    )
     assert (auth_row(world, alice, "m-1")["charged_amount"], committed(world)) == (MAX, MAX)
     assert_consistent(world)
 
@@ -961,16 +993,22 @@ async def test_overrun_charges_the_maximum_and_records_the_rest_as_an_incident(w
     for sql in ("UPDATE metered_incidents SET unfunded_amount = 1",
                 "UPDATE metered_incidents SET actual_cost = 1",
                 "UPDATE metered_incidents SET kind = 'additional_evidence'",
+                "UPDATE metered_incidents SET proposed_charge = 1",
+                "UPDATE metered_incidents SET charged_amount = 1",
+                "UPDATE metered_incidents SET charge_operation_id = NULL, charged_amount = NULL",
+                "UPDATE metered_incidents SET evidence_digest = 'x'",
+                "UPDATE metered_incidents SET statement_id = 'use_x'",
                 "DELETE FROM metered_incidents"):
         with pytest.raises(sqlite3.DatabaseError):
             with transaction(store.db) as conn:
                 conn.execute(sql)
 
-    # Every event Balance wrote is an existing type: the Trusted Log's
-    # Balance allowlist is unchanged and accepts all of them.
+    # Every event Balance wrote is an approved type; the incident has its
+    # opened event (the Trusted Log's allowlist now has the two incident types).
     types = {r[0] for r in store.db.execute("SELECT event_type FROM audit_outbox")}
     assert types <= BALANCE_EVENT_TYPES
-    assert len(BALANCE_EVENT_TYPES) == 8
+    assert INCIDENT_OPENED in types
+    assert BALANCE_EVENT_TYPES >= INCIDENT_EVENT_TYPES and len(BALANCE_EVENT_TYPES) == 10
 
 
 async def test_open_incident_blocks_new_risky_dispatch_until_resolved(world):
@@ -1134,10 +1172,14 @@ async def test_late_and_conflicting_evidence_is_flagged_never_charged(world):
     kinds = sorted(i["kind"] for i in list_incidents(store, CORRECTOR))
     assert kinds == ["additional_evidence", "conflicting_evidence"]
 
-    # Nothing was charged again, and the original receipt is untouched.
+    # Nothing was charged again, and the original receipt is untouched. The
+    # only new events are the incidents' own records.
     after = snapshot_balance(store)
-    for table in ("balances", "operations", "holds", "postings", "audit_outbox"):
+    for table in ("balances", "operations", "holds", "postings", "posting_lines"):
         assert after[table] == ledger[table], table
+    assert after["audit_outbox"][:len(ledger["audit_outbox"])] == ledger["audit_outbox"]
+    new_types = [r[3] for r in after["audit_outbox"][len(ledger["audit_outbox"]):]]
+    assert new_types == [INCIDENT_OPENED, INCIDENT_OPENED]
     assert tuple(row_of(world, alice, "m-1")) == tuple(row)
     again = await verb(world, "metered_receipt", alice, "m-1")
     assert {**again, "under_review": False} == receipt
@@ -1157,6 +1199,10 @@ async def test_additional_statements_present_at_settlement_are_flagged(world):
     assert [i["kind"] for i in list_incidents(world.store, CORRECTOR)] == [
         "additional_evidence",
     ]
+    # The same amendment seen again by the review pass is the same evidence:
+    # still flagged (it differs from the settlement), never recorded twice.
+    assert (await world.metered.review_evidence())["flagged"] == 1
+    assert len(list_incidents(world.store, CORRECTOR)) == 1
     assert_consistent(world)
 
 
@@ -1496,6 +1542,556 @@ async def test_metered_records_are_immutable(world):
 
 
 # --------------------------------------------------------------------------
+# Review fix 1: verified overrun evidence is durable before money moves
+# --------------------------------------------------------------------------
+
+CAPTURE_FAILURE = (
+    "CREATE TRIGGER synthetic_capture_failure BEFORE INSERT ON operations "
+    "WHEN NEW.op_type = 'capture' AND NEW.category = 'metered' "
+    "BEGIN SELECT RAISE(ABORT, 'synthetic capture failure'); END"
+)
+
+
+def fail_captures(w, how: str):
+    """Make every metered capture fail until the returned function is
+    called: a database-level abort (sqlite3 error), or a refusal raised by
+    the store (BalanceError). Deterministic; nothing else is affected."""
+    if how == "database_abort":
+        with transaction(w.store.db) as conn:
+            conn.execute(CAPTURE_FAILURE)
+
+        def restore() -> None:
+            with transaction(w.store.db) as conn:
+                conn.execute("DROP TRIGGER synthetic_capture_failure")
+        return restore
+
+    def refuse(*args, **kwargs):
+        raise HoldNotOpen("synthetic capture refusal")
+    w.store._capture_plan = refuse
+    return lambda: delattr(w.store, "_capture_plan")
+
+
+def outbox_event(store: BalanceStore, event_id: str):
+    return store.db.execute(
+        "SELECT * FROM audit_outbox WHERE event_id = ?", (event_id,)
+    ).fetchone()
+
+
+@pytest.mark.parametrize("how", ["store_refusal", "database_abort"])
+async def test_failed_overrun_capture_keeps_incident_and_gate_until_recovered(world, how):
+    alice, bob, store = world.alice, world.bob, world.store
+    await metered_grant(world, bob, 10 * UNIT)
+    restore = fail_captures(world, how)
+    if how == "store_refusal":
+        view = await run(world, alice, "m-1", ref="q-over")
+        assert (view["state"], view["charged_amount"], view["under_review"]) == (
+            "dispatching", None, True,
+        )
+    else:
+        assert (await run_error(world, alice, "m-1", ref="q-over")).code == "balance_unavailable"
+    assert row_of(world, alice, "m-1")["state"] == "dispatching"
+
+    # No money moved: the maximum is still held, nothing was captured.
+    assert bal(world, "wallet-a") == (10 * UNIT, MAX, 10 * UNIT - MAX)
+    assert ops(world, "capture") == 0
+    # The verified evidence is durable: a PROPOSED charge, nothing committed.
+    [inc] = list_incidents(store, CORRECTOR)
+    assert (inc["kind"], inc["actual_cost"], inc["proposed_charge"], inc["unfunded_amount"],
+            inc["max_amount"]) == ("overrun", OVER, MAX, OVER - MAX, MAX)
+    assert (inc["charged_amount"], inc["charge_operation_id"]) == (None, None)
+    # ... and recorded through the outbox in the transaction that created it.
+    event = outbox_event(store, opened_event_id(inc["incident_id"]))
+    assert event["event_type"] == INCIDENT_OPENED and event["status"] == "pending"
+    payload = json.loads(event["payload"])
+    assert (payload["proposed_charge"], payload["unfunded_amount"]) == (MAX, OVER - MAX)
+    assert "charged_amount" not in payload
+
+    # The gate is closed: no new risky dispatch, for any account.
+    assert not gate_open(store, SVC)
+    before = snapshot_balance(store), snapshot_auth(world.auth)
+    for who, rid in ((alice, "m-2"), (bob, "b-1")):
+        assert (await run_error(world, who, rid)).code == "service_gated"
+    assert (snapshot_balance(store), snapshot_auth(world.auth)) == before
+    # An uncommitted overrun cannot be resolved away (which would reopen the gate).
+    with pytest.raises(InvalidRequest):
+        resolve_incident(store, CORRECTOR, inc["incident_id"], resolution="owner_reviewed")
+    assert not gate_open(store, SVC)
+    # Still failing: retries keep everything exactly as it is.
+    for _ in range(2):
+        assert (await world.metered.reconcile())["unresolved"] == 1
+    assert len(list_incidents(store, CORRECTOR)) == 1 and ops(world, "capture") == 0
+    assert_consistent(world)
+
+    # Recovery: settled from the persisted evidence, once.
+    restore()
+    assert await world.metered.reconcile() == {"examined": 1, "resolved": 1, "unresolved": 0}
+    row = row_of(world, alice, "m-1")
+    assert (row["state"], row["actual_cost"], row["charged_amount"],
+            row["overrun_incident_id"]) == ("settled", OVER, MAX, inc["incident_id"])
+    assert ops(world, "capture") == 1
+    assert bal(world, "wallet-a") == (10 * UNIT - MAX, 0, 10 * UNIT - MAX)
+    assert bal(world, "svc-revenue") == (MAX, 0, MAX)
+    [inc] = list_incidents(store, CORRECTOR)
+    assert (inc["proposed_charge"], inc["charged_amount"], inc["charge_operation_id"]) == (
+        MAX, MAX, row["capture_operation_id"],
+    )
+    assert store.get_operation(SYSTEM, row["capture_operation_id"])["refs"]["incident"] == (
+        inc["incident_id"]
+    )
+    assert auth_row(world, alice, "m-1")["charged_amount"] == MAX
+    # The work ran once and was never dispatched again.
+    assert len(world.service.work_runs) == 1 and count(world.service, "dispatches") == 1
+    n_ops = count(store, "operations")
+    assert (await world.metered.reconcile())["examined"] == 0
+    assert count(store, "operations") == n_ops
+    assert_consistent(world)
+
+    # Only now may the owner resolve it; the resolution is an outbox record too.
+    assert resolve_incident(store, CORRECTOR, inc["incident_id"],
+                            resolution="owner_reviewed") is True
+    resolved = outbox_event(store, resolved_event_id(inc["incident_id"]))
+    assert (resolved["event_type"], resolved["actor"]) == (INCIDENT_RESOLVED, "synthetic-owner")
+    assert json.loads(resolved["payload"])["resolution"] == "owner_reviewed"
+    assert gate_open(store, SVC)
+    assert (await run(world, bob, "b-1"))["charged_amount"] == PARTIAL
+    assert_consistent(world)
+
+
+async def test_settlement_after_restart_is_bound_to_the_persisted_evidence(world):
+    alice = world.alice
+    fail_captures(world, "store_refusal")
+    assert (await run(world, alice, "m-1", ref="q-over"))["state"] == "dispatching"
+    [inc] = list_incidents(world.store, CORRECTOR)
+    close_world(world)                       # restart: nothing kept in memory
+    open_world(world)
+
+    service = TamperingService(world.service)
+    use_services(world, service)
+    changed = _first_statement(actual_cost=OVER + 1)
+    service.rewrites["status"] = [changed]
+    assert (await world.metered.reconcile())["resolved"] == 1
+    # The service was not asked again: the persisted evidence decided.
+    assert service.rewrites["status"] == [changed]
+    row = row_of(world, alice, "m-1")
+    assert (row["actual_cost"], row["charged_amount"], row["evidence_digest"]) == (
+        OVER, MAX, inc["evidence_digest"],
+    )
+    assert ops(world, "capture") == 1
+    assert_consistent(world)
+
+
+# --------------------------------------------------------------------------
+# Review fix 2: late and conflicting evidence is kept, by content
+# --------------------------------------------------------------------------
+
+
+async def test_changed_content_under_a_settled_statement_id_is_never_suppressed(world):
+    alice, store = world.alice, world.store
+    await run(world, alice, "m-1", ref="q-over")
+    row = row_of(world, alice, "m-1")
+    service = TamperingService(world.service)
+    use_services(world, service)
+    plus_one = _first_statement(actual_cost=OVER + 1)
+    service.rewrites["status"] = [plus_one, plus_one, _first_statement(actual_cost=OVER + 2)]
+    for _ in range(3):
+        assert (await world.metered.review_evidence())["flagged"] == 1
+    conflicts = [i for i in list_incidents(store, CORRECTOR)
+                 if i["kind"] == "conflicting_evidence"]
+    # Identical evidence once; each different content its own record.
+    assert sorted(i["actual_cost"] for i in conflicts) == [OVER + 1, OVER + 2]
+    assert {i["statement_id"] for i in conflicts} == {row["evidence_id"]}
+    assert len({i["evidence_digest"] for i in conflicts} | {row["evidence_digest"]}) == 3
+    for i in conflicts:
+        assert (i["proposed_charge"], i["charged_amount"], i["unfunded_amount"]) == (
+            None, None, None,
+        )
+    # Charged once, on the evidence the settlement is bound to.
+    assert ops(world, "capture") == 1
+    assert (row_of(world, alice, "m-1")["charged_amount"], committed(world)) == (MAX, MAX)
+    assert bal(world, "wallet-a") == (10 * UNIT - MAX, 0, 10 * UNIT - MAX)
+    assert_consistent(world)
+
+
+async def test_changed_late_amendment_under_the_same_statement_id_is_kept(world):
+    alice, store = world.alice, world.store
+    await run(world, alice, "m-1")
+    row = row_of(world, alice, "m-1")
+    late = world.service.amend_usage(row["dispatch_id"], 11, "succeeded")
+    assert (await world.metered.review_evidence())["flagged"] == 1
+    ledger = snapshot_balance(store)
+
+    def late_costs(cost):
+        return lambda a: {**a, "statements": [a["statements"][0],
+                                              {**a["statements"][1], "actual_cost": cost}]}
+    service = TamperingService(world.service)
+    use_services(world, service)
+    service.rewrites["status"] = [late_costs(12), late_costs(12), lambda a: a]
+    for _ in range(3):
+        assert (await world.metered.review_evidence())["flagged"] == 1
+    found = [(i["kind"], i["statement_id"], i["actual_cost"])
+             for i in list_incidents(store, CORRECTOR)]
+    assert found == [("additional_evidence", late, 11), ("conflicting_evidence", late, 12)]
+    expected = {evidence_digest(row["dispatch_id"], {
+        "statement_id": late, "kind": "amendment", "actual_cost": cost,
+        "action_outcome": "succeeded"}) for cost in (11, 12)}
+    assert {i["evidence_digest"] for i in list_incidents(store, CORRECTOR)} == expected
+    # Never charged: ledger, settlement record and Auth unchanged.
+    after = snapshot_balance(store)
+    for table in ("balances", "operations", "holds", "postings", "posting_lines",
+                  "metered_requests"):
+        assert after[table] == ledger[table], table
+    assert auth_row(world, alice, "m-1")["charged_amount"] == PARTIAL
+    assert_consistent(world)
+
+
+async def test_statements_about_activity_settled_as_not_dispatched_are_conflicting(world):
+    view = await run(world, world.alice, "m-1", quote="quote-mismatch")
+    assert view["settlement_basis"] == "not_dispatched"
+    service = TamperingService(world.service)
+    use_services(world, service)
+    statement = {"statement_id": "use_forged", "kind": "final", "actual_cost": 9,
+                 "action_outcome": "succeeded"}
+    service.rewrites["status"] = [
+        lambda a: {"outcome": "final", "dispatch_id": a["dispatch_id"],
+                   "dispatch_digest": a["dispatch_digest"], "statements": [statement]},
+    ] * 2
+    for _ in range(2):
+        assert (await world.metered.review_evidence())["flagged"] == 1
+    [inc] = list_incidents(world.store, CORRECTOR)
+    assert (inc["kind"], inc["statement_id"], inc["actual_cost"]) == (
+        "conflicting_evidence", "use_forged", 9,
+    )
+    assert ops(world, "capture") == 0
+    assert_consistent(world)
+
+
+# --------------------------------------------------------------------------
+# Review fix 3: incidents through the outbox and the Trusted Log
+# --------------------------------------------------------------------------
+
+
+class DirectLog:
+    """Reaches the log's handler with the Balance uid, as the socket would."""
+
+    def __init__(self, log: LogService, caller: CallContext) -> None:
+        self.log = log
+        self.caller = caller
+        self.calls = 0
+
+    async def deliver(self, **kwargs):
+        self.calls += 1
+        return await self.log.append(self.caller, {"producer": "balance_service", **kwargs})
+
+
+class LoseAcknowledgement:
+    def __init__(self, real) -> None:
+        self.real = real
+
+    async def deliver(self, **kwargs):
+        await self.real.deliver(**kwargs)
+        raise RpcError("no_response", "append")
+
+
+class LogDown:
+    async def deliver(self, **kwargs):
+        raise RpcError("unavailable", "synthetic log outage")
+
+
+def end_backoff(store: BalanceStore) -> None:
+    with transaction(store.db) as conn:
+        conn.execute("UPDATE audit_outbox SET next_attempt_at = '' WHERE status = 'pending'")
+
+
+def with_log_delivery(cfg):
+    return dataclasses.replace(cfg, raw={
+        **cfg.raw, "balance": {**cfg.raw["balance"], "trusted_log_delivery": True},
+    })
+
+
+NON_FINANCIAL_READERS = (Role.INFER, Role.FETCH, Role.CAP, Role.PKG, Role.AUTH, Role.KILLSWITCH)
+
+
+async def test_incident_records_reach_the_trusted_log_reliably(world):
+    alice, store = world.alice, world.store
+    cfg = with_log_delivery(world.cfg)
+    log = LogService(cfg)
+    try:
+        client = DirectLog(log, ctx(cfg, Role.BALANCE))
+        delivery = BalanceLogDelivery(store, cfg, log_client=client)
+        assert (await delivery.deliver_pending())["failed"] == 0        # setup history
+        restore = fail_captures(world, "store_refusal")
+        assert (await run(world, alice, "m-1", ref="q-over"))["state"] == "dispatching"
+        [inc] = list_incidents(store, CORRECTOR)
+        opened = opened_event_id(inc["incident_id"])
+        pending = [r["event_id"] for r in store.db.execute(
+            "SELECT event_id FROM audit_outbox WHERE status = 'pending' ORDER BY stream_seq")]
+        assert pending[-1] == opened                     # the hold, then the incident
+        assert (await delivery.deliver_pending(limit=len(pending) - 1))["delivered"] == (
+            len(pending) - 1
+        )
+
+        # The incident is delivered although its capture failed; a log
+        # outage and a lost acknowledgement lose nothing and duplicate nothing.
+        ledger = {t: snapshot_balance(store)[t] for t in ("balances", "operations", "holds")}
+        delivery.relay.log_client = LogDown()
+        assert (await delivery.deliver_pending())["failed"] == 1
+        delivery.relay.log_client = LoseAcknowledgement(client)
+        end_backoff(store)
+        assert (await delivery.deliver_pending())["failed"] == 1
+        assert outbox_event(store, opened)["status"] == "pending"
+        delivery.relay.log_client = client
+        end_backoff(store)
+        assert (await delivery.deliver_pending())["delivered"] == 1
+        assert {t: snapshot_balance(store)[t] for t in ledger} == ledger
+
+        restore()
+        await world.metered.reconcile()
+        assert resolve_incident(store, CORRECTOR, inc["incident_id"],
+                                resolution="owner_reviewed") is True
+        assert (await delivery.deliver_pending()) == {"delivered": 2, "rejected": 0, "failed": 0}
+
+        rows = [dict(r) for r in store.db.execute(
+            "SELECT * FROM audit_outbox WHERE event_type IN (?, ?) ORDER BY stream_seq",
+            (INCIDENT_OPENED, INCIDENT_RESOLVED))]
+        events = [e for e in log.db.execute(
+            "SELECT * FROM trusted_events WHERE event_type LIKE 'balance.metered_incident_%' "
+            "ORDER BY seq")]
+        assert [e["event_type"] for e in events] == [INCIDENT_OPENED, INCIDENT_RESOLVED]
+        for row, event in zip(rows, events):
+            stored = json.loads(event["payload"])
+            assert stored["_event"]["id"] == row["event_id"]
+            assert {k: v for k, v in stored.items() if k != "_event"} == json.loads(row["payload"])
+            assert (event["producer"], event["actor"]) == ("balance", row["actor"])
+            assert (row["status"], row["log_seq"]) == ("delivered", event["seq"])
+            check_incident_event(row["event_type"], json.loads(row["payload"]))
+            # Digests and integers only: no raw evidence, no dispatch reference.
+            text = event["payload"]
+            for raw in (inc["statement_id"], inc["dispatch_id"], inc["detail"], "detail",
+                        "statement", alice.token):
+                assert raw not in text, raw
+        assert json.loads(events[0]["payload"])["evidence_digest"] == inc["evidence_digest"]
+        # Recorded once per stable id despite the lost acknowledgement.
+        assert log.db.execute(
+            "SELECT COUNT(*) FROM event_receipts WHERE event_id = ?", (opened,),
+        ).fetchone()[0] == 1
+        again = await client.deliver(
+            event_id=rows[0]["event_id"], event_type=rows[0]["event_type"],
+            actor=rows[0]["actor"], payload=json.loads(rows[0]["payload"]),
+            occurred_at=rows[0]["occurred_at"], event_version=rows[0]["event_version"],
+        )
+        assert again["duplicate"] is True and again["seq"] == rows[0]["log_seq"]
+
+        # Private financial records: owner and operator only.
+        for role in (Role.DASH, Role.LOG):
+            seen = await log.query(ctx(cfg, role), {"event_type_prefix": "balance.metered_"})
+            assert [r["event_type"] for r in seen] == [INCIDENT_RESOLVED, INCIDENT_OPENED]
+        for role in NON_FINANCIAL_READERS:
+            for args in ({}, {"limit": 1000}, {"event_type": INCIDENT_OPENED},
+                         {"event_type_prefix": "balance.metered_"}):
+                seen = await log.query(ctx(cfg, role), dict(args))
+                assert not any(r["event_type"].startswith("balance.") for r in seen), role
+        assert (await log.verify(ctx(cfg, Role.DASH), {"from_seq": 1}))["ok"] is True
+        assert delivery.status()["rejected"] == 0
+        assert_consistent(world)
+    finally:
+        log.db.close()
+
+
+GOOD_OPENED = {
+    "incident_id": "inc_" + "a" * 32, "kind": "overrun", "account_id": "acct-1",
+    "request_id": "m-1", "service_id": SVC, "asset_code": ASSET, "max_amount": MAX,
+    "actual_cost": OVER, "proposed_charge": MAX, "unfunded_amount": OVER - MAX,
+    "evidence_digest": "b" * 64,
+}
+GOOD_RESOLVED = {
+    "incident_id": "inc_" + "a" * 32, "kind": "overrun", "account_id": "acct-1",
+    "request_id": "m-1", "service_id": SVC, "asset_code": ASSET, "resolution": "owner_reviewed",
+}
+GOOD_ADDITIONAL = {**GOOD_OPENED, "kind": "additional_evidence", "actual_cost": 11,
+                   "proposed_charge": None, "unfunded_amount": None}
+
+MALFORMED_INCIDENT_EVENTS = {
+    "raw_detail": (INCIDENT_OPENED, {**GOOD_OPENED, "detail": '{"statement_id":"use_1"}'}),
+    "raw_statement_id": (INCIDENT_OPENED, {**GOOD_OPENED, "statement_id": "use_1"}),
+    "no_digest": (INCIDENT_OPENED, {k: v for k, v in GOOD_OPENED.items()
+                                    if k != "evidence_digest"}),
+    "digest_not_hex": (INCIDENT_OPENED, {**GOOD_OPENED, "evidence_digest": "use_1"}),
+    "cost_float": (INCIDENT_OPENED, {**GOOD_OPENED, "actual_cost": float(OVER)}),
+    "max_bool": (INCIDENT_OPENED, {**GOOD_OPENED, "max_amount": True}),
+    "cost_text": (INCIDENT_OPENED, {**GOOD_OPENED, "actual_cost": str(OVER)}),
+    "proposed_not_max": (INCIDENT_OPENED, {**GOOD_OPENED, "proposed_charge": MAX - 1}),
+    "gap_not_full": (INCIDENT_OPENED, {**GOOD_OPENED, "unfunded_amount": OVER - MAX - 1}),
+    "committed_charge": (INCIDENT_OPENED, {**GOOD_OPENED, "charged_amount": MAX}),
+    "not_an_overrun": (INCIDENT_OPENED, {**GOOD_OPENED, "actual_cost": MAX}),
+    "charge_without_overrun": (INCIDENT_OPENED, {**GOOD_ADDITIONAL, "proposed_charge": 1}),
+    "unknown_kind": (INCIDENT_OPENED, {**GOOD_OPENED, "kind": "agent_debt"}),
+    "bad_incident_id": (INCIDENT_OPENED, {**GOOD_OPENED, "incident_id": "inc_x"}),
+    "free_text_resolution": (INCIDENT_RESOLVED, {**GOOD_RESOLVED,
+                                                 "resolution": "Owner said it is fine"}),
+    "resolution_with_amount": (INCIDENT_RESOLVED, {**GOOD_RESOLVED, "amount": 1}),
+}
+
+
+def test_incident_event_shapes_are_shared_and_exact():
+    assert INCIDENT_KINDS == SCHEMA_INCIDENT_KINDS
+    for event_type, payload in ((INCIDENT_OPENED, GOOD_OPENED),
+                                (INCIDENT_OPENED, GOOD_ADDITIONAL),
+                                (INCIDENT_RESOLVED, GOOD_RESOLVED)):
+        check_incident_event(event_type, payload)
+        assert prepare_check({"event_type": event_type, "actor": "balance_metered",
+                              "payload": balance_outbox.canonical(payload)}) is None
+    for event_type, payload in MALFORMED_INCIDENT_EVENTS.values():
+        with pytest.raises(InvalidIncidentEvent):
+            check_incident_event(event_type, payload)
+        # Kept and reported locally, never sent.
+        assert prepare_check({"event_type": event_type, "actor": "balance_metered",
+                              "payload": balance_outbox.canonical(payload)}) == REJECT_MALFORMED
+
+
+@pytest.mark.parametrize("name", sorted(MALFORMED_INCIDENT_EVENTS))
+async def test_trusted_log_refuses_malformed_incident_records(world, name):
+    cfg = with_log_delivery(world.cfg)
+    log = LogService(cfg)
+    try:
+        event_type, payload = MALFORMED_INCIDENT_EVENTS[name]
+        args = {"producer": "balance_service", "event_type": event_type,
+                "actor": "balance_metered", "payload": payload,
+                "event_id": "evt_bal_" + "1" * 32,
+                "occurred_at": "2026-12-15T10:00:00.000000+00:00", "event_version": 1}
+        with pytest.raises(RpcError) as excinfo:
+            await log.append(ctx(cfg, Role.BALANCE), args)
+        assert excinfo.value.code == "bad_request"
+        assert log.db.execute("SELECT COUNT(*) FROM trusted_events").fetchone()[0] == 0
+        good = GOOD_OPENED if event_type == INCIDENT_OPENED else GOOD_RESOLVED
+        assert (await log.append(ctx(cfg, Role.BALANCE), {**args, "payload": good}))["seq"] == 1
+        # Only the Balance producer may write them at all.
+        with pytest.raises(RpcError) as excinfo:
+            await log.append(ctx(cfg, Role.DASH), {**args, "payload": good,
+                                                   "event_id": "evt_bal_" + "2" * 32})
+        assert excinfo.value.code == "denied"
+    finally:
+        log.db.close()
+
+
+async def test_store_verification_detects_missing_or_altered_incident_records(world):
+    await run(world, world.alice, "m-1", ref="q-over")
+    [inc] = list_incidents(world.store, CORRECTOR)
+    assert_consistent(world)
+    event_id = opened_event_id(inc["incident_id"])
+    payload = json.loads(outbox_event(world.store, event_id)["payload"])
+    payload["unfunded_amount"] += 1
+    with transaction(world.store.db) as conn:
+        conn.execute("DROP TRIGGER audit_outbox_content_immutable")
+        conn.execute("UPDATE audit_outbox SET payload = ? WHERE event_id = ?",
+                     (balance_outbox.canonical(payload), event_id))
+    problems = world.store.verify()["problems"]
+    assert problems == [f"incident {inc['incident_id']}: event does not match"]
+    with transaction(world.store.db) as conn:
+        conn.execute("DROP TRIGGER audit_outbox_no_delete")
+        conn.execute("DELETE FROM audit_outbox WHERE event_id = ?", (event_id,))
+    assert world.store.verify()["problems"] == [f"incident {inc['incident_id']}: no event"]
+
+
+def downgrade_incidents_to_v5(store: BalanceStore) -> None:
+    """Rebuild metered_incidents as a version-5 store left it (one
+    `charged_amount`, no digests, no committed-charge link) and remove the
+    incident events, which version 5 never wrote."""
+    v5 = [s for s in METERED_SCHEMA_STATEMENTS if "metered_incidents" in s]
+    columns = ("incident_id", "dedupe_key", "kind", "account_id", "request_id", "service_id",
+               "asset_code", "dispatch_id", "evidence_ref", "max_amount", "actual_cost",
+               "charged_amount", "unfunded_amount", "detail", "state", "created_at",
+               "resolved_at", "resolved_by", "resolution")
+    with transaction(store.db) as conn:
+        rows = conn.execute("SELECT * FROM metered_incidents ORDER BY rowid").fetchall()
+        conn.execute("DROP TRIGGER metered_incidents_append_only")
+        conn.execute("DROP TRIGGER metered_incidents_no_delete")
+        conn.execute("DROP TABLE metered_incidents")
+        for statement in v5:
+            conn.execute(statement)
+        for r in rows:
+            values = {k: r[k] for k in columns}
+            values["charged_amount"] = r["proposed_charge"]
+            conn.execute(
+                f"INSERT INTO metered_incidents ({', '.join(columns)}) "
+                f"VALUES ({','.join('?' for _ in columns)})",
+                tuple(values[k] for k in columns),
+            )
+        conn.execute("DROP TRIGGER audit_outbox_no_delete")
+        conn.execute("DELETE FROM audit_outbox WHERE event_type IN (?, ?)",
+                     (INCIDENT_OPENED, INCIDENT_RESOLVED))
+        for statement in balance_outbox.OUTBOX_SCHEMA_STATEMENTS:
+            conn.execute(statement)
+        conn.execute("PRAGMA user_version = 5")
+
+
+def incident_snapshot(store: BalanceStore):
+    incidents = [dict(r) for r in store.db.execute(
+        "SELECT * FROM metered_incidents ORDER BY incident_id")]
+    events = {r["event_id"]: (r["event_type"], r["actor"], r["payload"], r["occurred_at"])
+              for r in store.db.execute(
+                  "SELECT * FROM audit_outbox WHERE event_type IN (?, ?)",
+                  (INCIDENT_OPENED, INCIDENT_RESOLVED))}
+    return incidents, events
+
+
+async def test_version_5_incidents_are_migrated_with_their_events(world):
+    alice = world.alice
+    await run(world, alice, "m-1", ref="q-over")
+    [overrun] = list_incidents(world.store, CORRECTOR)
+    assert resolve_incident(world.store, CORRECTOR, overrun["incident_id"],
+                            resolution="owner_reviewed") is True
+    await run(world, alice, "m-2")
+    world.service.amend_usage(row_of(world, alice, "m-2")["dispatch_id"], 11, "succeeded")
+    assert (await world.metered.review_evidence(limit=10))["flagged"] == 1
+    before = incident_snapshot(world.store)
+    assert sorted(v[0] for v in before[1].values()) == [
+        INCIDENT_OPENED, INCIDENT_OPENED, INCIDENT_RESOLVED,
+    ]
+
+    downgrade_incidents_to_v5(world.store)
+    close_world(world)
+    open_world(world)
+    assert world.store.db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 6
+    # Every row, id, digest and committed charge, and the very same events.
+    assert incident_snapshot(world.store) == before
+    assert_consistent(world)
+
+
+async def test_version_6_incident_migration_is_all_or_nothing(world):
+    await run(world, world.alice, "m-1")
+    row = row_of(world, world.alice, "m-1")
+    downgrade_incidents_to_v5(world.store)
+    with transaction(world.store.db) as conn:
+        # A version-5 overrun row whose capture cannot be found.
+        conn.execute(
+            "INSERT INTO metered_incidents (incident_id, dedupe_key, kind, account_id, "
+            "request_id, service_id, asset_code, dispatch_id, evidence_ref, max_amount, "
+            "actual_cost, charged_amount, unfunded_amount, detail, state, created_at) "
+            "VALUES ('inc_" + "c" * 32 + "', 'k', 'overrun', ?, ?, ?, ?, ?, ?, ?, ?, "
+            "?, ?, ?, 'open', ?)",
+            (row["account_id"], row["request_id"], SVC, ASSET, row["dispatch_id"],
+             row["evidence_id"], MAX, OVER, MAX, OVER - MAX,
+             json.dumps({"statement_id": row["evidence_id"], "kind": "final",
+                         "actual_cost": OVER, "action_outcome": "succeeded"}), utc_now()),
+        )
+    close_world(world)
+    with pytest.raises(SchemaError):
+        BalanceStore(world.db_path)
+    probe = sqlite3.connect(world.db_path)
+    try:
+        assert probe.execute("PRAGMA user_version").fetchone()[0] == 5
+        names = {r[0] for r in probe.execute("SELECT name FROM sqlite_master")}
+        assert "metered_incidents_v6" not in names and "metered_incidents" in names
+        assert probe.execute(
+            "SELECT COUNT(*) FROM audit_outbox WHERE event_type LIKE 'balance.metered_%'"
+        ).fetchone()[0] == 0
+    finally:
+        probe.close()
+    # The fixture's teardown closes the (already closed) connections again;
+    # closing a sqlite3 connection twice is a no-op.
+
+
+# --------------------------------------------------------------------------
 # Schema migration and the shared intent
 # --------------------------------------------------------------------------
 
@@ -1516,7 +2112,7 @@ def test_version_4_balance_database_gains_metered_settlement(tmp_path):
 
     reopened = BalanceStore(path)
     try:
-        assert reopened.db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 5
+        assert reopened.db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 6
         for table in METERED_TABLES:
             assert reopened.db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
         assert [tuple(r) for r in reopened.db.execute(

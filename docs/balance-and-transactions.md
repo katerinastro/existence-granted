@@ -125,6 +125,12 @@ Python integers, and checks:
   The issuance contra account is created with its asset and
   has no event of its own. Setup events without a matching
   row, and events of unknown type, are reported.
+- each metered incident has exactly its
+  `balance.metered_incident_opened` event, and a
+  `balance.metered_incident_resolved` event exactly when it
+  is resolved, with the expected id, type, actor, timestamp
+  and payload; incident events without an incident are
+  reported.
 
 The payload's `initiator` is not stored in the setup rows,
 so only its presence and form are checked, not its value.
@@ -1000,7 +1006,8 @@ request ids are `metered:<id>:hold|capture|void`, category
 | 3 | Balance | Hold the maximum for the beneficiary (`held`). |
 | 4 | Auth `metered_claim` | **The ordering point.** Single use; re-checks freeze, token binding and grant. → `claimed`, or `denied` (hold voided). |
 | 5 | Balance + service | In ONE transaction: gate check and `claimed` → `dispatching`. Only then is `dispatch` called, **once**. Later attempts only call `status`. A closed gate instead settles at zero (not dispatched). |
-| 6 | Balance | Settle on correlated evidence, in one transaction with the capture or void and any incident (`settled`). |
+| 6a | Balance | Evidence first: commit verified overrun evidence (the `overrun` incident with its **proposed** charge) and any additional or conflicting statements, with their outbox events. The service's gate is closed from here on. |
+| 6b | Balance | Then, in one transaction: the capture or void, the **committed** charge on the overrun incident, and `dispatching` → `settled`. If it fails, 6a stays and `reconcile()` retries 6b from the persisted evidence. |
 | 7 | Auth `metered_settle` | Records the exact charge; the rest of the maximum is released from the grant. |
 
 **Outcomes.**
@@ -1010,7 +1017,7 @@ request ids are `metered:<id>:hold|capture|void`, category
 | Not dispatched (service refused before work, or its durable tombstone for an id it never received) | Definitive zero: hold voided, `settlement_basis = not_dispatched`. |
 | Dispatched, cost unknown (`running`, timeout, lost reply, no telemetry, uncorrelated answer) | Nothing changes. The hold stays. Never released on a timeout. |
 | Final verified cost C ≤ maximum (zero allowed) | Charge exactly C: one partial capture that releases the rest of the hold; C = 0 voids it. |
-| Final verified cost C > maximum (overrun) | Charge exactly the held maximum. Record the unfunded C − maximum in full as an `overrun` incident. |
+| Final verified cost C > maximum (overrun) | Record the evidence first: an `overrun` incident with C, the proposed charge (the held maximum) and the unfunded C − maximum in full; the gate closes. Then charge exactly the held maximum and record that committed charge on the incident. |
 | Correlated but malformed or ambiguous evidence | Nothing applied; `ambiguous_evidence` incident. |
 
 The settled record binds the final statement's id, its
@@ -1052,9 +1059,23 @@ synthetic service):
 debt, credit, a negative balance, new issuance, a
 subsidy or any posting beyond the authorized hold. The
 agent pays the held maximum. The full verified cost, the
-amount charged and the unfunded difference are recorded in
-`metered_incidents`, and the capture's refs name the
-incident. Any **open** incident of a service (overrun,
+**proposed** charge (`proposed_charge`, the held maximum)
+and the unfunded difference are committed in
+`metered_incidents` **before** any money moves, so the
+gate is closed even if the capture then fails. The
+**committed** charge (`charged_amount` and
+`charge_operation_id`) is recorded on the incident only in
+the transaction of the capture, whose refs name the
+incident. A failed capture therefore leaves: the incident,
+the closed gate, the open hold of the maximum, nothing
+captured, and the request in `dispatching`. `reconcile()`
+retries the capture from the persisted evidence (the
+service is not asked again; settlement is bound to that
+evidence) until it commits. An overrun cannot be resolved
+before its charge has committed. There is at most one
+overrun per activity (unique index), and one capture
+request id, so nothing is charged twice. Any **open**
+incident of a service (overrun,
 conflicting, additional or ambiguous evidence) closes that
 service's metered gate for **every** account and quote:
 
@@ -1078,15 +1099,59 @@ cannot read or resolve incidents; `list_incidents` needs the
 
 **Late and conflicting evidence.** `review_evidence(limit)`
 re-reads the service's answer for settled activity in
-bounded, rotating batches (own durable cursor). Additional
-statements become `additional_evidence` incidents (one per
-statement). A final statement or outcome that differs from
-the settled one becomes `conflicting_evidence` (one per
-distinct answer). Nothing is charged again and the original
-receipt is never overwritten. Amendments already present at
-settlement are flagged the same way. An answer that cannot
-be attributed to the dispatch (wrong id or digest) is only
-logged, never applied.
+bounded, rotating batches (own durable cursor). Cost
+evidence is identified by its **content**: the statement
+bound to its dispatch (`evidence_digest`), not just its
+statement id. Each statement that differs from the
+evidence the settlement is bound to is recorded:
+
+- a new amendment: `additional_evidence`;
+- another final statement, or **changed content under a
+  statement id already seen** (the settled final or an
+  earlier amendment): `conflicting_evidence`;
+- any statement about activity settled as not dispatched:
+  `conflicting_evidence`.
+
+Identical evidence is recorded once per activity (unique
+index on the digest), however often or wherever it is seen;
+different content is never suppressed. An answer that
+conflicts as a whole (other outcome) is
+`conflicting_evidence`, and a malformed one
+`ambiguous_evidence`, one per distinct answer. Nothing is
+charged again and the original receipt is never
+overwritten. Amendments already present at settlement are
+recorded the same way, before the money moves. An answer
+that cannot be attributed to the dispatch (wrong id or
+digest) is only logged, never applied.
+
+**Incident records in the Trusted Log.** Every incident
+writes `balance.metered_incident_opened` in the transaction
+that creates it, and `balance.metered_incident_resolved` in
+the transaction that resolves it, through the store's
+existing transactional outbox; the existing opt-in relay
+delivers them (at least once, recorded once). Event ids are
+stable (derived from the incident id, itself derived from
+the incident's content-bound dedupe key). Payloads have one
+exact shape (`common/metered_incident_events.py`), checked
+by Balance before enqueueing, by the delivery before sending
+(`malformed_financial_event`, kept and reported) and by the
+Trusted Log before recording (`bad_request`):
+
+| Event | Payload |
+|---|---|
+| `balance.metered_incident_opened` | `incident_id`, `kind`, `account_id`, `request_id`, `service_id`, `asset_code`, `max_amount`, `actual_cost`, `proposed_charge`, `unfunded_amount`, `evidence_digest` |
+| `balance.metered_incident_resolved` | `incident_id`, `kind`, `account_id`, `request_id`, `service_id`, `asset_code`, `resolution` |
+
+Only identifiers, a short resolution code, a SHA-256 digest
+and exact integers: no statement id, service answer,
+incident detail or dispatch reference. The opened event
+states the **proposed** charge; the committed charge is the
+metered capture event, whose refs name the incident. Like
+every `balance.*` record, they can be written only by the
+Balance producer and read only by the financial readers
+(dashboard and log operator). `BalanceStore.verify()` checks
+that each incident has exactly its events, with exactly the
+expected content, and that no incident event is orphaned.
 
 **Accounting.** Three amounts are kept apart:
 
@@ -1096,6 +1161,11 @@ logged, never applied.
 - the system-side discrepancy, `actual_cost −
   charged_amount` (> 0 only on an overrun), recorded in the
   incident and never posted.
+
+On an overrun incident, `proposed_charge` (recorded with the
+evidence) and `charged_amount` (set only with the committed
+capture) are kept apart, so a proposed charge is never
+mistaken for money that moved.
 
 Conservation holds: agent plus system balances always equal
 the issued supply.
@@ -1159,7 +1229,19 @@ Production uid rules are those of transfers. The shipped
 `metered_requests`, `metered_incidents` and
 `metered_reconcile_cursor`, migrated additively from
 versions 1 to 4 in one transaction with the version change
-(all or nothing). Older code refuses version 5. Auth adds
+(all or nothing). Older code refuses version 5.
+Version 6 rebuilds `metered_incidents` in place (every row,
+id, dedupe key and resolution kept): it adds
+`statement_id`, `evidence_digest`, `proposed_charge` and
+`charge_operation_id`, unique indexes for identical evidence
+and for one overrun per activity, and triggers that allow
+only the one-time committed charge and `open` → `resolved`.
+Existing overruns get their proposed and committed charge
+from their capture; existing statement incidents get their
+digest; each existing incident gets its outbox event(s).
+All of it commits with the version, or none of it (a
+version-5 row that does not check out refuses the
+migration). Older code refuses version 6. Auth adds
 `metered_grant_limits` and `metered_authorizations` with
 `CREATE TABLE IF NOT EXISTS` in one transaction, as for
 purchases; its schema version (7) is unchanged.
@@ -1175,12 +1257,17 @@ purchases; its schema version (7) is unchanged.
   expiry). Operators must deliver telemetry, run
   `reconcile()` and `review_evidence()`; nothing schedules
   them.
-- Incidents are durable Balance rows. They are not Trusted
-  Log events (the `balance.*` allowlist is unchanged); only
-  the overrun capture's refs reach the log. Delivering
-  incident records needs a new, separately approved event
-  type. Answers that cannot be attributed to a dispatch are
-  only logged.
+- Incidents are durable Balance rows, and their opening and
+  resolution are Trusted Log records (two approved
+  `balance.*` types, above) once delivery is enabled; until
+  then they stay pending in the outbox. The incident detail
+  itself stays in Balance only. Answers that cannot be
+  attributed to a dispatch are only logged.
+- A capture that keeps failing keeps the maximum held and
+  the service gated until it commits; there is no automatic
+  release. Operators see it as an open, uncommitted overrun
+  (`charged_amount` null) and must remove the cause and run
+  `reconcile()`.
 - The gate is per service and conservative; there is no
   finer scope and no owner RPC verb yet for listing or
   resolving incidents (in-process functions only).

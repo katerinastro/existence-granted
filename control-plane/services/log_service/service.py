@@ -61,7 +61,9 @@ role. They are accepted only when that role is configured
 `true` in this service's own configuration; otherwise nobody may write them
 (see common.config.balance_log_delivery_enabled). That producer may call
 `append` and nothing else, only for BALANCE_EVENT_TYPES, only with a stable
-event id, and only with content the redactor leaves unchanged.
+event id, and only with content the redactor leaves unchanged. Metered
+incident records (`balance.metered_incident_opened` / `_resolved`) must in
+addition have exactly their approved shape (common.metered_incident_events).
 
 `query` leaves `balance.*` events out for every caller except the dashboard
 (owner) and the log's own uid (operator). In production a caller sees them
@@ -93,6 +95,11 @@ from common.config import (
 )
 from common.dbutil import connect, transaction, utc_now
 from common.hashchain import GENESIS_HASH, canonical_json, entry_hash, verify_chain
+from common.metered_incident_events import (
+    INCIDENT_EVENT_TYPES,
+    InvalidIncidentEvent,
+    check_incident_event,
+)
 from common.redact import default_redactor
 from common.sockrpc import CallContext, RpcError, RpcServer, UidPolicy
 from common.storage import Storage, build_storage
@@ -156,6 +163,9 @@ BALANCE_EVENT_TYPES: frozenset[str] = frozenset({
     "balance.hold_captured",
     "balance.hold_voided",
     "balance.compensated",
+    # Metered settlement incidents (exact shapes: common.metered_incident_events).
+    "balance.metered_incident_opened",
+    "balance.metered_incident_resolved",
 })
 
 #: Who may read raw financial records (`balance.*` events) through `query`:
@@ -558,6 +568,8 @@ class LogService:
           any of it (a reference shaped like a token, a sensitive key name),
           the event is refused instead of being stored with a silently
           changed amount, account or reference.
+        * Metered incident records must have exactly their approved shape
+          (common.metered_incident_events): no raw evidence, no free text.
         """
         balance_caller = self._is_balance_producer(ctx)
         financial = is_financial_event_type(event_type)
@@ -581,6 +593,13 @@ class LogService:
                 "bad_request",
                 "monetary event would be altered by redaction; refused, not rewritten",
             )
+        if event_type in INCIDENT_EVENT_TYPES:
+            # Incident records have one exact shape: identifiers, codes, a
+            # digest and exact integers only, never raw evidence.
+            try:
+                check_incident_event(event_type, payload)
+            except InvalidIncidentEvent as exc:
+                raise RpcError("bad_request", f"malformed metered incident event: {exc}") from None
 
     # -- verbs -----------------------------------------------------------
 

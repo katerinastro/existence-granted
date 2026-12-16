@@ -54,9 +54,31 @@ Protocol (durable on each side; no network wait inside a SQLite transaction)
    and `claimed -> dispatching`; only then is `dispatch` called, once. A
    closed gate settles the request as not dispatched (zero) instead. Later
    attempts only ask `status`, never dispatch again.
-6. Settle on the service's correlated evidence (above), in one transaction
-   with the capture or void and any incident.
+6. Settle on the service's correlated evidence (above), in two steps:
+   a. evidence first: verified overrun evidence (the `overrun` incident with
+      the verified cost, the PROPOSED charge and the unfunded difference)
+      and any additional or conflicting statements are committed, with their
+      outbox events, and the service's gate is closed, BEFORE money moves;
+   b. then, in one transaction, the capture (or void), the COMMITTED charge
+      on the overrun incident and `dispatching -> settled`.
+   If (b) fails, (a) stays: the incident is kept, the gate stays closed, the
+   hold stays, and `reconcile()` retries (b) from the persisted evidence
+   without asking the service again. Settlement is bound to the first
+   persisted overrun evidence; anything that later disagrees is recorded as
+   conflicting evidence, never applied.
 7. Auth `metered_settle`: the charge stays counted; the rest is released.
+
+Evidence is identified by its content (the statement bound to its dispatch,
+`evidence_digest`): identical evidence is recorded once; a new statement is
+`additional_evidence`; another final statement, or changed content under a
+statement id already seen, is `conflicting_evidence`. Nothing is suppressed
+and nothing is charged twice: one capture request id per activity, at most
+one overrun incident per activity, and settlement only from `dispatching`.
+
+Incidents are recorded through the store's transactional outbox
+(`balance.metered_incident_opened` / `_resolved`, metered_events.py) and
+delivered to the Trusted Log by the existing opt-in relay; their payloads
+carry evidence digests only, never raw evidence.
 
 `reconcile()` drives unresolved requests from durable state (bounded, fair,
 durable cursor). `review_evidence()` re-reads the evidence of settled
@@ -91,6 +113,7 @@ from common.dbutil import transaction, utc_now
 from common.metered_intent import (
     InvalidMeteredIntent,
     answer_digest,
+    check_statement,
     check_statements,
     dispatch_digest,
     dispatch_id,
@@ -113,6 +136,7 @@ from .errors import (
     NotFound,
     SetupConflict,
 )
+from .metered_events import enqueue_incident_opened, enqueue_incident_resolved
 from .metered_schema import METERED_TERMINAL_STATES
 from .store import (
     CAP_CORRECT,
@@ -327,7 +351,12 @@ def resolve_incident(
     touch the evidence. Any real remedy (for example a referenced
     compensation, or provider-side follow-up) is a separate, explicit act.
     When the last open incident of a service is resolved, its metered gate
-    opens again. False if already resolved."""
+    opens again. False if already resolved.
+
+    An overrun whose charge has not committed yet (its settlement failed
+    and awaits `reconcile()`) cannot be resolved: the gate stays closed
+    until the activity is actually settled. The resolution is written to the
+    outbox (`balance.metered_incident_resolved`) in the same transaction."""
     store._require_writable()
     _require(caller, CAP_CORRECT)
     incident_id = _check_id(incident_id, "incident_id")
@@ -335,17 +364,26 @@ def resolve_incident(
         raise InvalidRequest("resolution must be a short lowercase code")
     with transaction(store.db) as conn:
         row = conn.execute(
-            "SELECT state FROM metered_incidents WHERE incident_id = ?", (incident_id,)
+            "SELECT * FROM metered_incidents WHERE incident_id = ?", (incident_id,)
         ).fetchone()
         if row is None:
             raise NotFound(f"unknown incident {incident_id}")
         if row["state"] != "open":
             return False
-        conn.execute(
+        if row["kind"] == "overrun" and row["charge_operation_id"] is None:
+            raise InvalidRequest(
+                "the overrun's settlement has not committed; it stays open until reconciled"
+            )
+        cursor = conn.execute(
             "UPDATE metered_incidents SET state = 'resolved', resolved_at = ?, "
             "resolved_by = ?, resolution = ? WHERE incident_id = ? AND state = 'open'",
             (utc_now(), caller.acting, resolution, incident_id),
         )
+        if cursor.rowcount != 1:
+            raise LedgerInvariantError("metered incident changed while resolving it")
+        enqueue_incident_resolved(conn, conn.execute(
+            "SELECT * FROM metered_incidents WHERE incident_id = ?", (incident_id,)
+        ).fetchone())
         return True
 
 
@@ -621,39 +659,151 @@ class BalanceMetered:
     # -- incidents ---------------------------------------------------------------
 
     @staticmethod
-    def _incident_in(
-        conn: sqlite3.Connection, row: sqlite3.Row, kind: str, evidence_ref: str,
-        detail: Any, *, actual_cost: int | None = None, charged_amount: int | None = None,
-        unfunded_amount: int | None = None,
-    ) -> str:
-        """Record one incident, once: the same kind, request and evidence
-        again is the same incident (deterministic id). Returns its id."""
-        dedupe_key = f"{kind}:{row['account_id']}:{row['request_id']}:{evidence_ref}"
+    def _insert_incident_in(
+        conn: sqlite3.Connection, row: sqlite3.Row, kind: str, *, dedupe_key: str,
+        evidence_ref: str, detail: Any, statement_id: str | None = None,
+        digest: str | None = None, actual_cost: int | None = None,
+        proposed_charge: int | None = None, unfunded_amount: int | None = None,
+    ) -> tuple[str, bool]:
+        """Record one incident once (deterministic id from its dedupe key),
+        with its `balance.metered_incident_opened` outbox event in the same
+        transaction. Returns (incident id, newly recorded)."""
         existing = conn.execute(
             "SELECT incident_id FROM metered_incidents WHERE dedupe_key = ?", (dedupe_key,)
         ).fetchone()
         if existing is not None:
-            return existing["incident_id"]
+            return existing["incident_id"], False
         incident_id = "inc_" + hashlib.sha256(dedupe_key.encode()).hexdigest()[:32]
         conn.execute(
             "INSERT INTO metered_incidents (incident_id, dedupe_key, kind, account_id, "
-            "request_id, service_id, asset_code, dispatch_id, evidence_ref, max_amount, "
-            "actual_cost, charged_amount, unfunded_amount, detail, state, created_at) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,'open',?)",
+            "request_id, service_id, asset_code, dispatch_id, evidence_ref, statement_id, "
+            "evidence_digest, max_amount, actual_cost, proposed_charge, unfunded_amount, "
+            "detail, state, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'open',?)",
             (
                 incident_id, dedupe_key, kind, row["account_id"], row["request_id"],
                 row["service_id"], row["asset_code"], row["dispatch_id"], evidence_ref,
-                row["max_amount"], actual_cost, charged_amount, unfunded_amount,
-                _detail(detail), utc_now(),
+                statement_id, digest, row["max_amount"], actual_cost, proposed_charge,
+                unfunded_amount, _detail(detail), utc_now(),
             ),
         )
-        return incident_id
+        enqueue_incident_opened(conn, conn.execute(
+            "SELECT * FROM metered_incidents WHERE incident_id = ?", (incident_id,)
+        ).fetchone())
+        return incident_id, True
 
-    def _flag(self, row: sqlite3.Row, kind: str, answer: Any, *,
-              evidence_ref: str | None = None, actual_cost: int | None = None) -> None:
+    def _answer_incident_in(self, conn: sqlite3.Connection, row: sqlite3.Row, kind: str,
+                            answer: Any) -> bool:
+        """An incident about a whole answer (ambiguous, or conflicting as a
+        whole), identified by the answer's content digest: the same answer
+        again is the same incident, a changed one is a new incident."""
+        ref = answer_digest(answer)
+        return self._insert_incident_in(
+            conn, row, kind, evidence_ref=ref, detail=answer,
+            dedupe_key=f"{kind}:{row['account_id']}:{row['request_id']}:{ref}",
+        )[1]
+
+    def _statement_incident_in(
+        self, conn: sqlite3.Connection, row: sqlite3.Row, kind: str, ref: str,
+        statement: dict[str, Any], *, proposed_charge: int | None = None,
+        unfunded_amount: int | None = None,
+    ) -> tuple[str, bool]:
+        """An incident about one cost statement, identified by its CONTENT
+        (the statement bound to its dispatch): identical evidence is recorded
+        once per activity, whatever it is later seen as; changed content
+        under the same statement id is a different, new record."""
+        digest = evidence_digest(ref, statement)
+        existing = conn.execute(
+            "SELECT incident_id, kind FROM metered_incidents WHERE account_id = ? "
+            "AND request_id = ? AND evidence_digest = ?",
+            (row["account_id"], row["request_id"], digest),
+        ).fetchone()
+        if existing is not None:
+            if kind == "overrun" and existing["kind"] != "overrun":
+                raise LedgerInvariantError("overrun evidence already recorded as another kind")
+            return existing["incident_id"], False
+        return self._insert_incident_in(
+            conn, row, kind, evidence_ref=statement["statement_id"], detail=statement,
+            dedupe_key=f"evidence:{row['account_id']}:{row['request_id']}:{digest}",
+            statement_id=statement["statement_id"], digest=digest,
+            actual_cost=statement["actual_cost"], proposed_charge=proposed_charge,
+            unfunded_amount=unfunded_amount,
+        )
+
+    def _record_statements_in(
+        self, conn: sqlite3.Connection, row: sqlite3.Row, ref: str,
+        statements: list[dict[str, Any]], *, bound_id: str | None, bound_digest: str | None,
+    ) -> int:
+        """Compare statements with the evidence the settlement is (or will
+        be) bound to, and record every one that differs: a new amendment is
+        `additional_evidence`; another final statement, changed content under
+        a statement id already seen, or any statement about activity settled
+        as not dispatched (no bound evidence) is `conflicting_evidence`.
+        Identical evidence already recorded is not recorded again. Returns
+        how many statements differ (new or already recorded)."""
+        seen: dict[str, set[str]] = {}
+        for r in conn.execute(
+            "SELECT statement_id, evidence_digest FROM metered_incidents "
+            "WHERE account_id = ? AND request_id = ? AND evidence_digest IS NOT NULL",
+            (row["account_id"], row["request_id"]),
+        ):
+            seen.setdefault(r["statement_id"], set()).add(r["evidence_digest"])
+        if bound_id is not None:
+            seen.setdefault(bound_id, set()).add(bound_digest)
+        known = {d for digests in seen.values() for d in digests}
+        differing = 0
+        for statement in statements:
+            digest = evidence_digest(ref, statement)
+            if bound_digest is not None and digest == bound_digest:
+                continue
+            differing += 1
+            if digest in known:
+                continue
+            if (
+                bound_digest is None
+                or statement["statement_id"] in seen
+                or statement["kind"] == "final"
+            ):
+                kind = "conflicting_evidence"
+            else:
+                kind = "additional_evidence"
+            self._statement_incident_in(conn, row, kind, ref, statement)
+            seen.setdefault(statement["statement_id"], set()).add(digest)
+            known.add(digest)
+        return differing
+
+    @staticmethod
+    def _pending_overrun_in(conn: sqlite3.Connection, row: sqlite3.Row) -> sqlite3.Row | None:
+        """The overrun of this activity whose evidence is persisted but whose
+        charge has not committed yet (at most one; unique index)."""
+        return conn.execute(
+            "SELECT * FROM metered_incidents WHERE account_id = ? AND request_id = ? "
+            "AND kind = 'overrun' AND charge_operation_id IS NULL",
+            (row["account_id"], row["request_id"]),
+        ).fetchone()
+
+    @staticmethod
+    def _persisted_final(row: sqlite3.Row, incident: sqlite3.Row) -> dict[str, Any] | None:
+        """The final statement persisted with an overrun incident, re-checked
+        against its stored digest; None (logged) if it does not check out."""
+        try:
+            statement = check_statement(json.loads(incident["detail"]))
+            ok = (
+                statement["kind"] == "final"
+                and statement["statement_id"] == incident["statement_id"]
+                and statement["actual_cost"] == incident["actual_cost"]
+                and evidence_digest(row["dispatch_id"], statement) == incident["evidence_digest"]
+            )
+        except (TypeError, ValueError):
+            ok = False
+        if not ok:
+            log.critical("metered %s: persisted overrun evidence does not check out; "
+                         "hold kept for review", row["request_id"])
+            return None
+        return statement
+
+    def _flag(self, row: sqlite3.Row, kind: str, answer: Any) -> None:
         with transaction(self.store.db) as conn:
-            self._incident_in(conn, row, kind, evidence_ref or answer_digest(answer), answer,
-                              actual_cost=actual_cost)
+            self._answer_incident_in(conn, self._current(conn, row), kind, answer)
         log.critical("metered %s: %s recorded for review; gate of %s closed",
                      row["request_id"], kind, row["service_id"])
 
@@ -883,9 +1033,21 @@ class BalanceMetered:
         return self._apply(row, answer, d["dispatch_id"], digest)
 
     async def _poll(self, row: sqlite3.Row) -> bool:
-        """From `dispatching`: ask `status` only. Never dispatches again."""
+        """From `dispatching`: ask `status` only. Never dispatches again.
+
+        If verified overrun evidence is already persisted (an earlier
+        settlement attempt failed after committing it), settlement is retried
+        from that evidence, without asking the service: it is bound to it."""
         if row["dispatch_id"] in self._inflight:
             return False
+        pending = self._pending_overrun_in(self.store.db, row)
+        if pending is not None:
+            if self._bound_dispatch(row) is None:
+                return False
+            final = self._persisted_final(row, pending)
+            if final is None:
+                return False
+            return self._commit_settlement(row, row["dispatch_id"], final)
         service = self._service(row)
         if service is None:
             return False
@@ -934,6 +1096,11 @@ class BalanceMetered:
                 current = self._current(conn, row)
                 if current["state"] != "dispatching":
                     return True
+                if self._pending_overrun_in(conn, current) is not None:
+                    # Verified overrun evidence is already persisted: this
+                    # answer contradicts it. Recorded, never applied.
+                    self._answer_incident_in(conn, current, "conflicting_evidence", answer)
+                    return False
                 self._settle_zero_in(conn, current, "dispatching", reason)
             return True
         try:
@@ -945,9 +1112,56 @@ class BalanceMetered:
 
     def _settle_usage(self, row: sqlite3.Row, ref: str,
                       statements: list[dict[str, Any]]) -> bool:
+        """Settle on verified usage evidence, in two steps.
+
+        (a) Evidence first, committed on its own: an overrun incident (the
+        verified cost, the PROPOSED charge = the held maximum, the full
+        unfunded difference) and every additional or conflicting statement,
+        with their outbox events. From here the service's gate is closed,
+        whatever happens to the money. If overrun evidence of this activity
+        was already persisted by an earlier attempt, the settlement stays
+        bound to it and this answer's differing statements are recorded as
+        conflicting evidence.
+
+        (b) The money: see _commit_settlement."""
+        with transaction(self.store.db) as conn:
+            current = self._current(conn, row)
+            if current["state"] != "dispatching":
+                return True
+            if current["dispatch_id"] != ref:
+                log.critical("metered %s: evidence is for another dispatch; kept",
+                             row["request_id"])
+                return False
+            pending = self._pending_overrun_in(conn, current)
+            if pending is not None:
+                final = self._persisted_final(current, pending)
+                if final is None:
+                    return False
+            else:
+                final = statements[0]
+                maximum = current["max_amount"]
+                if final["actual_cost"] > maximum:
+                    # The unfunded difference is recorded in full, on the
+                    # system side. It is never charged, posted or owed.
+                    self._statement_incident_in(
+                        conn, current, "overrun", ref, final, proposed_charge=maximum,
+                        unfunded_amount=final["actual_cost"] - maximum,
+                    )
+            differing = self._record_statements_in(
+                conn, current, ref, statements, bound_id=final["statement_id"],
+                bound_digest=evidence_digest(ref, final),
+            )
+        if pending is not None or differing or final["actual_cost"] > row["max_amount"]:
+            log.critical("metered %s: evidence recorded for review before settlement; "
+                         "gate of %s closed", row["request_id"], row["service_id"])
+        return self._commit_settlement(row, ref, final)
+
+    def _commit_settlement(self, row: sqlite3.Row, ref: str, final: dict[str, Any]) -> bool:
         """Charge the verified cost, capped at the held maximum, in ONE
-        transaction with the capture (or void) and any incident."""
-        final, amendments = statements[0], statements[1:]
+        transaction with the capture (or void), the COMMITTED charge of an
+        overrun incident and `dispatching -> settled`. A failure rolls back
+        only this step: the evidence, the incident and the closed gate stay,
+        and reconcile() retries from the persisted evidence."""
         actual = final["actual_cost"]
         try:
             with transaction(self.store.db) as conn:
@@ -955,11 +1169,10 @@ class BalanceMetered:
                 if current["state"] != "dispatching":
                     return True
                 if current["dispatch_id"] != ref:
-                    log.critical("metered %s: evidence is for another dispatch; kept",
-                                 row["request_id"])
-                    return False
+                    raise LedgerInvariantError("evidence is for another dispatch")
                 maximum = current["max_amount"]
                 charged = min(actual, maximum)
+                digest = evidence_digest(ref, final)
                 refs = {
                     "metered_request": current["request_id"], "quote": current["quote_id"],
                     "dispatch": ref, "evidence": final["statement_id"],
@@ -967,25 +1180,20 @@ class BalanceMetered:
                 cols: dict[str, Any] = {
                     "settlement_basis": "usage_evidence",
                     "evidence_id": final["statement_id"],
-                    "evidence_digest": evidence_digest(ref, final),
+                    "evidence_digest": digest,
                     "actual_cost": actual,
                     "charged_amount": charged,
                     "action_outcome": final["action_outcome"],
                 }
+                incident = None
                 if actual > maximum:
-                    # The unfunded difference is recorded in full, on the
-                    # system side. It is never charged, posted or owed.
-                    incident = self._incident_in(
-                        conn, current, "overrun", final["statement_id"], final,
-                        actual_cost=actual, charged_amount=charged,
-                        unfunded_amount=actual - maximum,
-                    )
-                    refs["incident"] = incident
-                    cols["overrun_incident_id"] = incident
-                for extra in amendments:
-                    self._incident_in(conn, current, "additional_evidence",
-                                      extra["statement_id"], extra,
-                                      actual_cost=extra["actual_cost"])
+                    incident = self._pending_overrun_in(conn, current)
+                    if incident is None or incident["evidence_digest"] != digest:
+                        raise LedgerInvariantError(
+                            "overrun evidence was not persisted before settlement"
+                        )
+                    refs["incident"] = incident["incident_id"]
+                    cols["overrun_incident_id"] = incident["incident_id"]
                 caller = TrustedCaller(current["account_id"])
                 if charged > 0:
                     receipt = self.store._run_in(conn, caller, *self.store._capture_plan(
@@ -995,11 +1203,22 @@ class BalanceMetered:
                     cols["capture_operation_id"] = receipt["operation_id"]
                 else:
                     cols["void_operation_id"] = self._void_in(conn, current, refs=refs)
+                if incident is not None:
+                    # The proposed charge is now the committed one.
+                    cursor = conn.execute(
+                        "UPDATE metered_incidents SET charged_amount = ?, "
+                        "charge_operation_id = ? WHERE incident_id = ? "
+                        "AND charge_operation_id IS NULL",
+                        (charged, cols["capture_operation_id"], incident["incident_id"]),
+                    )
+                    if cursor.rowcount != 1:
+                        raise LedgerInvariantError("overrun charge changed while settling")
                 if not self._transition_in(conn, current, "dispatching", "settled", **cols):
                     raise LedgerInvariantError("metered request changed while settling")
             return True
         except BalanceError:
-            log.critical("metered %s: verified cost not settleable; kept for review",
+            log.critical("metered %s: verified cost not settleable yet; evidence, incident "
+                         "and hold kept, gate closed; retried by reconcile()",
                          row["request_id"], exc_info=True)
             return False
 
@@ -1203,45 +1422,48 @@ class BalanceMetered:
         if not self._is_about(answer, d["dispatch_id"], digest):
             log.critical("metered %s: review answer about another dispatch", row["request_id"])
             return "unavailable"
-        kind, extras = self._review_finding(row, answer, d["dispatch_id"])
-        if kind is None and not extras:
+        kind, statements = self._review_finding(row, answer)
+        if kind is None and statements is None:
             return "consistent"
         with transaction(self.store.db) as conn:
+            current = self._current(conn, row)
+            differing = 0
             if kind is not None:
-                self._incident_in(conn, row, kind, answer_digest(answer), answer)
-            for extra in extras:
-                self._incident_in(conn, row, "additional_evidence", extra["statement_id"],
-                                  extra, actual_cost=extra["actual_cost"])
+                self._answer_incident_in(conn, current, kind, answer)
+                differing += 1
+            if statements is not None:
+                # Compared with the evidence the settlement is bound to (none
+                # if it was settled as not dispatched).
+                differing += self._record_statements_in(
+                    conn, current, d["dispatch_id"], statements,
+                    bound_id=current["evidence_id"], bound_digest=current["evidence_digest"],
+                )
+        if not differing:
+            return "consistent"
         log.critical("metered %s: evidence after settlement recorded for review",
                      row["request_id"])
         return "flagged"
 
     def _review_finding(
-        self, row: sqlite3.Row, answer: dict[str, Any], ref: str,
-    ) -> tuple[str | None, list[dict[str, Any]]]:
-        """(incident kind or None, additional statements) for one correlated
-        answer about a settled activity, compared with its settlement."""
+        self, row: sqlite3.Row, answer: dict[str, Any],
+    ) -> tuple[str | None, list[dict[str, Any]] | None]:
+        """For one correlated answer about a settled activity: (kind of an
+        incident about the whole answer, or None; validated statements to
+        compare one by one with the settled evidence, or None)."""
         outcome = answer.get("outcome")
         keys = _ANSWER_KEYS.get(outcome) if isinstance(outcome, str) else None
         if keys is None or set(answer) != keys:
-            return "ambiguous_evidence", []
-        if row["settlement_basis"] == "not_dispatched":
-            return (None if outcome == "not_dispatched" else "conflicting_evidence"), []
+            return "ambiguous_evidence", None
+        if outcome == "not_dispatched":
+            if row["settlement_basis"] == "not_dispatched":
+                return None, None
+            return "conflicting_evidence", None
         if outcome != "final":
-            return "conflicting_evidence", []
+            return "conflicting_evidence", None
         try:
-            statements = check_statements(answer["statements"])
+            return None, check_statements(answer["statements"])
         except InvalidMeteredIntent:
-            return "ambiguous_evidence", []
-        final = statements[0]
-        if (
-            final["statement_id"] != row["evidence_id"]
-            or final["actual_cost"] != row["actual_cost"]
-            or final["action_outcome"] != row["action_outcome"]
-            or evidence_digest(ref, final) != row["evidence_digest"]
-        ):
-            return "conflicting_evidence", statements[1:]
-        return None, statements[1:]
+            return "ambiguous_evidence", None
 
     def _next_batch(self, pass_name: str, where: str, limit: int) -> list[sqlite3.Row]:
         columns = "SELECT created_at, account_id, request_id FROM metered_requests"
@@ -1356,8 +1578,15 @@ class BalanceMetered:
                             (row["overrun_incident_id"],),
                         ).fetchone()
                         if inc is None or inc["kind"] != "overrun" or (
-                            inc["actual_cost"], inc["charged_amount"], inc["unfunded_amount"],
-                        ) != (actual, charged, actual - row["max_amount"]):
+                            inc["account_id"], inc["request_id"], inc["actual_cost"],
+                            inc["proposed_charge"], inc["charged_amount"],
+                            inc["unfunded_amount"], inc["charge_operation_id"],
+                            inc["evidence_digest"],
+                        ) != (
+                            row["account_id"], row["request_id"], actual, row["max_amount"],
+                            charged, actual - row["max_amount"],
+                            row["capture_operation_id"], row["evidence_digest"],
+                        ):
                             problems.append(f"{label}: overrun not recorded in full")
                 elif state in ("cancelled", "denied"):
                     if hold is not None and (
@@ -1367,6 +1596,24 @@ class BalanceMetered:
                         problems.append(f"{label}: released activity still holds funds")
                 elif hold is not None and hold["status"] != "open":
                     problems.append(f"{label}: in-flight hold is {hold['status']}")
+            # Overruns: a proposed charge awaits settlement only while its
+            # activity is still dispatching; a committed one is exactly the
+            # settled activity's capture.
+            for inc in conn.execute(
+                "SELECT i.*, r.state AS request_state, r.overrun_incident_id AS bound_incident "
+                "FROM metered_incidents i JOIN metered_requests r "
+                "ON r.account_id = i.account_id AND r.request_id = i.request_id "
+                "WHERE i.kind = 'overrun'"
+            ):
+                label = f"incident {inc['incident_id']}"
+                if inc["charge_operation_id"] is None:
+                    if inc["request_state"] != "dispatching":
+                        problems.append(f"{label}: proposed charge of a request that is "
+                                        f"{inc['request_state']}")
+                elif inc["request_state"] != "settled" or (
+                    inc["bound_incident"] != inc["incident_id"]
+                ):
+                    problems.append(f"{label}: committed charge not bound to its settlement")
         return {"ok": not problems, "problems": problems, "requests": len(rows)}
 
     # -- RPC handlers ------------------------------------------------------------
