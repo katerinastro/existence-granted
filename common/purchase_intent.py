@@ -101,3 +101,27 @@ def purchase_digest(intent: dict[str, Any]) -> str:
 def fulfillment_id(intent: dict[str, Any]) -> str:
     """The service-side idempotency key of one purchase intent."""
     return f"ful_{purchase_digest(intent)[:40]}"
+
+
+#: What the service is asked to fulfill: no payer identity. `fulfillment_id`
+#: carries the binding to the whole intent.
+ORDER_FIELDS = (
+    "fulfillment_id", "service_id", "offer_id", "request_ref",
+    "asset_code", "amount", "beneficiary_account_id",
+)
+
+
+def order_digest(order: dict[str, Any]) -> str:
+    """SHA-256 over exactly the ORDER_FIELDS of an order.
+
+    The service stores it with each fulfillment and echoes it, with the
+    `fulfillment_id`, in every fulfillment and result answer. The
+    coordinator recomputes it from its own record and applies an answer only
+    if both match, so an answer can never be applied to another purchase.
+    (Unchanged encoding: existing service records stay valid.)"""
+    if not isinstance(order, dict) or set(order) != set(ORDER_FIELDS):
+        raise InvalidPurchaseIntent("order must have exactly the order fields")
+    body = {k: order[k] for k in ORDER_FIELDS}
+    return hashlib.sha256(
+        json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()

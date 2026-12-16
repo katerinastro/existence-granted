@@ -96,6 +96,13 @@ RESERVATION_TTL_SECONDS = 900
 #: confers authority rather than a record that authority was discussed.
 STANDING_CAPABILITIES = frozenset({"infer", "fetch", "cap", "pkg", "git"})
 
+#: Capabilities whose grants carry an exact subunit limit in their own table
+#: (transfer_grant_limits, purchase_grant_limits) and are used only by their
+#: own protocol (transfer_reserve, purchase_reserve). The legacy USD budget
+#: path (`reserve`, `_select_grant`) never reads, counts against or consumes
+#: them: a USD ceiling is not a monetary limit for these.
+EXACT_LIMIT_CAPABILITIES = frozenset({BALANCE_TRANSFER_CAPABILITY, BALANCE_PURCHASE_CAPABILITY})
+
 _TRANSFER_REASON_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 #: Balance operation ids (`op_` + hex) and any other Balance identifier.
 _TRANSFER_OPERATION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:\-]{0,127}$")
@@ -1318,7 +1325,13 @@ class AuthStore:
         Returns (grant_id, denial_reason). Grants expiring soonest are consumed
         first, so a grant does not sit unused until it lapses while a later one
         is drained.
+
+        Transfer and purchase grants are never selected here (see
+        EXACT_LIMIT_CAPABILITIES); `reserve` refuses them first, and this is
+        the second guard.
         """
+        if capability in EXACT_LIMIT_CAPABILITIES:
+            return None, "unsupported_grant"
         now = utc_now()
         rows = conn.execute(
             "SELECT * FROM grants WHERE capability = ? AND revoked_at IS NULL "
@@ -2474,10 +2487,11 @@ class AuthStore:
         """
         amount_usd = check_amount(amount_usd, name="amount_usd")
 
-        if capability == BALANCE_PURCHASE_CAPABILITY:
-            # Purchase grants are used only by purchase_reserve, with their
-            # exact subunit limit. The legacy USD budget path never reads,
-            # counts against or consumes them.
+        if capability in EXACT_LIMIT_CAPABILITIES:
+            # Transfer and purchase grants are used only by transfer_reserve
+            # and purchase_reserve, with their exact subunit limits. The
+            # legacy USD budget path never reads, counts against or consumes
+            # them, writes no reservation and consumes no invocation.
             return {
                 "granted": False, "reservation_id": None,
                 "reason": "unsupported_grant", "remaining_usd": 0.0, "window": "",

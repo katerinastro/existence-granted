@@ -353,7 +353,11 @@ Off by default. When `service_users.balance` is set and
   `expires_in_days`. `max_spend_usd`, `delegatable` and a
   scope are refused, and `delegate_grant` refuses transfer
   grants. The limit lives in `transfer_grant_limits`; the
-  REAL USD columns are never used for it.
+  REAL USD columns are never used for it. The legacy
+  `usage_reserve` path refuses the `balance_transfer`
+  capability outright (`unsupported_grant`, nothing
+  written, no invocation consumed), so it can never consume
+  or count against a transfer grant.
 - The Balance uid may introspect `balance_transfer` tokens
   and call four verbs that exist only with the opt-in:
   `transfer_reserve` (durable reservation against the

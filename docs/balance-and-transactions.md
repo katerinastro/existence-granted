@@ -432,7 +432,10 @@ grant with `create_grant` (`capability: balance_transfer`,
   of any other form (written by another path) is refused at
   use (`unsupported_grant`), never used with a limit
   ignored. Legacy USD limits are never read as monetary
-  limits.
+  limits, and the legacy `usage_reserve` path refuses the
+  `balance_transfer` capability (`unsupported_grant`): it
+  never selects, counts against or consumes an invocation
+  of a transfer grant.
 - Invocations are consumed at reservation, as for other
   grants. Expiry and revocation bind.
 - There is no automatic entitlement, no standing transfer
@@ -723,7 +726,7 @@ transaction:
 | 2 | Auth `purchase_reserve` | Durable authority reservation against a purchase grant for this asset **and service**, before any hold. → `reserved`, or `denied` (durable, final for the intent). |
 | 3 | Balance | Hold the price for the beneficiary (`held`). |
 | 4 | Auth `purchase_claim` | **The authorization ordering point.** Single-use. Re-checks freeze, the reserving token and binding, and the grant. → `claimed`, or `denied` (hold voided). Fulfillment may only begin after this. |
-| 5 | Service `fulfill` | Idempotent per fulfillment reference. A confirmed success with a durably stored result is applied by capturing the whole hold (`completed`, charged). A confirmed failure is applied by voiding the hold (`failed`, not charged). Anything else changes nothing. |
+| 5 | Service `fulfill` | Idempotent per fulfillment reference. Only a well-formed answer naming this purchase's `fulfillment_id` and `order_digest` is applied. A confirmed success with a durably stored result is applied by capturing the whole hold (`completed`, charged). A confirmed failure is applied by voiding the hold (`failed`, not charged). Anything else changes nothing. |
 | 6 | Auth `purchase_complete` / `purchase_release` | Bookkeeping: the price stays counted (charged), or is released from the grant (not charged). |
 
 **Fulfillment contract.** Service side, implemented by the
@@ -744,11 +747,43 @@ synthetic service:
   (`interrupted`). The work is never attempted again.
 - `result(order)` returns the stored result of a succeeded
   fulfillment, bound to the same order digest.
+- **Correlation.** Every `fulfill` and `result` answer about
+  a recorded fulfillment carries its `fulfillment_id` and
+  `order_digest` (`common/purchase_intent.py`, a SHA-256
+  over exactly the order fields). Before charging or
+  releasing anything, the coordinator re-derives the
+  fulfillment reference from the stored intent, recomputes
+  the order digest from its own record, and requires the
+  answer to have exactly the expected fields for its outcome
+  (`succeeded`: `result_ref`; `failed`: a well-formed
+  `reason`; `in_progress`: nothing more) with both
+  correlation values equal. The capture or void transaction
+  checks the fulfillment reference once more. A
+  `purchase_result` answer must likewise name this
+  fulfillment, order and settled `result_ref`. An answer
+  about another purchase, or a malformed one (missing or
+  extra fields, wrong types, unknown outcome, malformed
+  result reference or reason), is never applied: the
+  purchase stays unresolved, as for no answer. A record
+  whose fulfillment reference is not bound to its own
+  intent is never sent to the service.
+- **Durable results.** Triggers in the service's store, not
+  only its code, enforce that a fulfillment is recorded as
+  `started` first; a result is stored only for a `started`
+  fulfillment, under that fulfillment's id, one per
+  fulfillment; `succeeded` needs a stored result of that
+  same fulfillment; outcomes, identity and order digest are
+  final; and neither fulfillments nor results can be
+  modified or deleted. The guards are added with
+  `IF NOT EXISTS`, so an existing service database gains
+  them when it is next opened. The result is read by both
+  `result_ref` and `fulfillment_id`.
 
-**Ambiguity.** A timeout, lost reply, outage, `in_progress`
-or malformed answer from the service (or from Auth) is not
-proof of anything. The record stays where it was and the
-hold stays held: nothing is charged and nothing is released.
+**Ambiguity.** A timeout, lost reply, outage, `in_progress`,
+malformed or uncorrelated answer from the service (or a
+malformed answer from Auth) is not proof of anything. The
+record stays where it was and the hold stays held: nothing
+is charged and nothing is released.
 The step is asked again by a resubmission, a status-driven
 retry or `reconcile()`. Because the service answers from its
 own record, asking again never re-runs work.
@@ -882,13 +917,12 @@ its schema version (7) is unchanged.
   (`AuthStore.purchase_limits` is in-process only).
 - Offers have no Trusted Log event. Retirement is recorded
   only in the row.
-- Pre-existing, not changed here: the legacy `usage_reserve`
-  path selects grants by capability name and does not
-  exclude `balance_transfer` grants (it still needs a valid
-  token id of that capability). The `balance_purchase`
-  capability is excluded from it explicitly. Excluding
-  transfers too changes shipped behaviour and needs a
-  separate decision.
+- The legacy `usage_reserve` path (`AuthStore.reserve`)
+  refuses both `balance_transfer` and `balance_purchase`
+  (`unsupported_grant`) before reading any grant, and its
+  grant selection refuses them again. It writes no
+  reservation and consumes no invocation for either; its
+  behaviour for every other capability is unchanged.
 - Development mode (one shared uid) shows the plumbing, not
   isolation; uid rules are tested with synthetic uids.
 - Deployment gates are unchanged: independent emergency

@@ -36,7 +36,13 @@ from common.config import (
     balance_account_purchases_enabled,
 )
 from common.dbutil import transaction, utc_now
-from common.purchase_intent import fulfillment_id, purchase_digest
+from common.purchase_intent import (
+    ORDER_FIELDS,
+    InvalidPurchaseIntent,
+    fulfillment_id,
+    order_digest,
+    purchase_digest,
+)
 from common.redact import PLACEHOLDER, default_redactor
 from common.sockrpc import CallContext, RpcClient, RpcError
 from common.transfer_intent import intent_digest
@@ -174,6 +180,54 @@ class GatedService:
 
     async def result(self, order):
         return await self.inner.result(order)
+
+
+class TamperingService:
+    """Wraps the synthetic service, which still runs for real; each queued
+    rewrite replaces the next genuine answer of that verb (deterministic)."""
+
+    def __init__(self, inner: SyntheticFulfillmentService) -> None:
+        self.inner = inner
+        self.service_id = inner.service_id
+        self.rewrites: dict[str, list] = {"fulfill": [], "result": []}
+
+    async def _call(self, name, order):
+        answer = await getattr(self.inner, name)(order)
+        pending = self.rewrites[name]
+        return pending.pop(0)(answer) if pending else answer
+
+    async def fulfill(self, order):
+        return await self._call("fulfill", order)
+
+    async def result(self, order):
+        return await self._call("result", order)
+
+
+OTHER_FID = "ful_" + "0" * 40
+OTHER_DIGEST = "0" * 64
+
+
+def _without(key):
+    return lambda answer: {k: v for k, v in answer.items() if k != key}
+
+
+def _with(**values):
+    return lambda answer: {**answer, **values}
+
+
+#: Malformed or uncorrelated variants of a genuine service answer.
+ANSWER_REWRITES = {
+    "no_fulfillment_id": _without("fulfillment_id"),
+    "no_order_digest": _without("order_digest"),
+    "other_fulfillment_id": _with(fulfillment_id=OTHER_FID),
+    "other_order_digest": _with(order_digest=OTHER_DIGEST),
+    "fulfillment_id_not_text": _with(fulfillment_id=None),
+    "extra_field": _with(amount=1),
+    "outcome_not_text": _with(outcome=["succeeded"]),
+    "unknown_outcome": _with(outcome="done"),
+    "not_an_object": lambda answer: [answer],
+    "nothing": lambda answer: None,
+}
 
 
 @dataclass
@@ -1172,6 +1226,328 @@ def test_purchase_digest_binds_every_field_and_differs_from_transfers():
     assert intent_digest(transfer) != digest
     assert fulfillment_id(intent).startswith("ful_")
     assert fulfillment_id(intent) != fulfillment_id({**intent, "request_ref": "q-2"})
+
+
+def test_order_digest_binds_every_order_field_and_refuses_other_shapes():
+    order = {
+        "fulfillment_id": OTHER_FID, "service_id": SVC, "offer_id": "offer-1",
+        "request_ref": "q-1", "asset_code": ASSET, "amount": 5,
+        "beneficiary_account_id": "svc-revenue",
+    }
+    assert set(order) == set(ORDER_FIELDS)
+    digest = order_digest(order)
+    for key in ORDER_FIELDS:
+        changed = {**order, key: order[key] + 1 if key == "amount" else order[key] + "x"}
+        assert order_digest(changed) != digest, key
+    for bad in ({**order, "extra": 1}, {k: v for k, v in order.items() if k != "amount"},
+                None, [order]):
+        with pytest.raises(InvalidPurchaseIntent):
+            order_digest(bad)
+
+
+# --------------------------------------------------------------------------
+# Legacy USD reservation path: never transfer or purchase grants
+# --------------------------------------------------------------------------
+
+
+async def test_legacy_usd_path_never_uses_transfer_or_purchase_grants(world):
+    store, alice = world.auth.store, world.alice
+    # A supported transfer grant with room for exactly one invocation, and a
+    # transfer-capability grant with a legacy USD ceiling (another path).
+    transfer_grant = await world.auth.create_grant(ctx(world.cfg, Role.DASH), {
+        "capability": BALANCE_TRANSFER_CAPABILITY, "account_id": alice.account_id,
+        "asset_code": ASSET, "max_total_subunits": UNIT, "max_invocations": 1,
+    })
+    store.create_grant(capability=BALANCE_TRANSFER_CAPABILITY, scope={},
+                       created_by="OWNER", account_id=alice.account_id, max_spend_usd=100.0)
+    transfer_token = await issue(world.auth, world.cfg, alice.account_id, alice.execution_id,
+                                 BALANCE_TRANSFER_CAPABILITY)
+
+    def token_id(capability):
+        return store.db.execute(
+            "SELECT token_id FROM tokens WHERE capability = ? AND account_id = ?",
+            (capability, alice.account_id),
+        ).fetchone()["token_id"]
+
+    def reservations():
+        return store.db.execute("SELECT COUNT(*) FROM reservations").fetchone()[0]
+
+    before = snapshot_auth(world.auth), reservations()
+    for capability in (BALANCE_TRANSFER_CAPABILITY, BALANCE_PURCHASE_CAPABILITY):
+        for kwargs in ({"account_id": alice.account_id}, {},
+                       {"token_id": token_id(capability)},
+                       {"account_id": alice.account_id, "detail": {"x": 1}}):
+            result = store.reserve(capability=capability, amount_usd=0.0, **kwargs)
+            assert (result["granted"], result["reason"], result["reservation_id"],
+                    result["grant_id"]) == (False, "unsupported_grant", None, None), kwargs
+        # The grant selection refuses them too (second guard).
+        with transaction(store.db) as conn:
+            assert store._select_grant(conn, capability, 0.0,
+                                       account_id=alice.account_id) == (None, "unsupported_grant")
+    # Nothing written, nothing counted, no invocation consumed.
+    assert (snapshot_auth(world.auth), reservations()) == before
+
+    # The single invocation is still there for the transfer protocol itself.
+    transfers = BalanceTransfers(world.store, world.cfg, authority=world.authority)
+    view = await transfers.transfer_submit(ctx(world.cfg, Role.DASH), {
+        "token": transfer_token, "source_ip": IP, "request_id": "t-1",
+        "from_account_id": "wallet-a", "to_account_id": "wallet-b",
+        "asset_code": ASSET, "amount": 1,
+    })
+    assert view["state"] == "completed"
+    limits = store.transfer_limits(transfer_grant["grant_id"])
+    assert (limits["invocations_used"], limits["committed_subunits"]) == (1, 1)
+    assert store.purchase_limits(world.grant["grant_id"])["invocations_used"] == 0
+
+    # Unrelated legacy behaviour is unchanged: a USD grant of another
+    # capability is still selected, counted and consumed.
+    legacy = store.create_grant(capability="synthetic_publish", scope={}, created_by="OWNER",
+                                account_id=alice.account_id, max_spend_usd=1.0,
+                                max_invocations=2)
+    first = store.reserve(capability="synthetic_publish", amount_usd=0.5,
+                          account_id=alice.account_id)
+    assert (first["granted"], first["grant_id"]) == (True, legacy["grant_id"])
+    second = store.reserve(capability="synthetic_publish", amount_usd=0.6,
+                           account_id=alice.account_id)
+    assert (second["granted"], second["reason"]) == (False, "grant_exhausted")
+    used = store.db.execute("SELECT invocations_used FROM grants WHERE grant_id = ?",
+                            (legacy["grant_id"],)).fetchone()[0]
+    assert used == 1
+    assert_consistent(world)
+
+
+# --------------------------------------------------------------------------
+# Fulfillment and result answers are bound to the exact purchase
+# --------------------------------------------------------------------------
+
+
+def _ops(w, *types) -> int:
+    marks = ",".join("?" for _ in types)
+    return w.store.db.execute(
+        f"SELECT COUNT(*) FROM operations WHERE op_type IN ({marks})", types,
+    ).fetchone()[0]
+
+
+def _assert_still_claimed(w, request_id="p-1") -> None:
+    row = w.purchases._row(w.alice.account_id, request_id)
+    assert (row["state"], row["result_ref"], row["capture_operation_id"],
+            row["void_operation_id"]) == ("claimed", None, None, None)
+    assert auth_row(w, w.alice, request_id)["state"] == "claimed"
+
+
+@pytest.mark.parametrize("rewrite", sorted({**ANSWER_REWRITES, "bad_result_ref": None}))
+async def test_malformed_or_uncorrelated_success_is_never_charged(world, rewrite):
+    rewrites = {**ANSWER_REWRITES, "bad_result_ref": _with(result_ref="not a ref")}
+    service = TamperingService(world.service)
+    use_services(world, service)
+    service.rewrites["fulfill"] = [rewrites[rewrite]] * 2
+    view = await buy(world, world.alice, "p-1")
+    assert (view["state"], view["charged"], view["result_ref"]) == ("claimed", False, None)
+    assert (await world.purchases.reconcile())["unresolved"] == 1
+    _assert_still_claimed(world)
+    # Neither charged nor released: the hold stays exactly as placed.
+    assert bal(world, "wallet-a") == (10 * UNIT, PRICE, 10 * UNIT - PRICE)
+    assert bal(world, "svc-revenue") == (0, 0, 0)
+    assert _ops(world, "capture", "void") == 0
+    assert (await verb_error(world, "purchase_result", world.alice, "p-1")).code == "not_settled"
+    assert len(world.service.work_runs) == 1
+    assert_consistent(world)
+
+    # The genuine, correlated answer is then applied, once, without re-running.
+    assert await world.purchases.reconcile() == {"examined": 1, "resolved": 1, "unresolved": 0}
+    view = await verb(world, "purchase_status", world.alice, "p-1")
+    assert (view["state"], view["charged"]) == ("completed", True)
+    assert bal(world, "svc-revenue") == (PRICE, 0, PRICE)
+    assert _ops(world, "capture") == 1 and _ops(world, "void") == 0
+    assert len(world.service.work_runs) == 1
+    assert_consistent(world)
+
+
+@pytest.mark.parametrize("rewrite", sorted({**ANSWER_REWRITES, "bad_reason": None}))
+async def test_malformed_or_uncorrelated_failure_is_never_released(world, rewrite):
+    rewrites = {**ANSWER_REWRITES, "bad_reason": _with(reason="Not A Reason")}
+    service = TamperingService(world.service)
+    use_services(world, service)
+    service.rewrites["fulfill"] = [rewrites[rewrite]] * 2
+    view = await buy(world, world.alice, "p-1", ref="q-empty")
+    assert (view["state"], view["void_operation_id"]) == ("claimed", None)
+    assert (await world.purchases.reconcile())["unresolved"] == 1
+    _assert_still_claimed(world)
+    assert bal(world, "wallet-a") == (10 * UNIT, PRICE, 10 * UNIT - PRICE)
+    assert _ops(world, "capture", "void") == 0
+    assert world.auth.store.purchase_limits(world.grant["grant_id"])["committed_subunits"] == PRICE
+    assert_consistent(world)
+
+    assert (await world.purchases.reconcile())["resolved"] == 1
+    view = await verb(world, "purchase_status", world.alice, "p-1")
+    assert (view["state"], view["reason"], view["charged"]) == ("failed", "no_result", False)
+    assert bal(world, "wallet-a") == (10 * UNIT, 0, 10 * UNIT)
+    assert auth_row(world, world.alice, "p-1")["state"] == "released"
+    assert_consistent(world)
+
+
+async def test_answers_about_another_purchase_are_never_applied(world):
+    alice = world.alice
+    service = TamperingService(world.service)
+    use_services(world, service)
+    # Two genuine, well-formed answers about OTHER purchases of the same
+    # account, service and offer: one success, one failure.
+    assert (await buy(world, alice, "p-2", ref="q-other"))["state"] == "completed"
+    assert (await buy(world, alice, "p-3", ref="q-empty"))["state"] == "failed"
+    rows = {rid: world.purchases._row(alice.account_id, rid) for rid in ("p-2", "p-3")}
+    foreign = {rid: world.service._answer(world.service._row(row["fulfillment_id"]))
+               for rid, row in rows.items()}
+    assert foreign["p-2"]["outcome"] == "succeeded" and foreign["p-3"]["outcome"] == "failed"
+
+    service.rewrites["fulfill"] = [lambda _: dict(foreign["p-2"]),
+                                   lambda _: dict(foreign["p-3"])]
+    assert (await buy(world, alice, "p-1"))["state"] == "claimed"
+    assert (await world.purchases.reconcile())["unresolved"] == 1
+    _assert_still_claimed(world)
+    assert bal(world, "wallet-a") == (10 * UNIT - PRICE, PRICE, 10 * UNIT - 2 * PRICE)
+    assert bal(world, "svc-revenue") == (PRICE, 0, PRICE)
+    # The other purchases are untouched.
+    for rid, row in rows.items():
+        assert tuple(world.purchases._row(alice.account_id, rid)) == tuple(row)
+
+    assert (await world.purchases.reconcile())["resolved"] == 1
+    p1 = await verb(world, "purchase_status", alice, "p-1")
+    assert p1["state"] == "completed"
+    assert p1["result_ref"] not in (rows["p-2"]["result_ref"], None)
+    assert bal(world, "svc-revenue") == (2 * PRICE, 0, 2 * PRICE)
+
+    # Result retrieval: another purchase's stored result, or this purchase's
+    # correlation with another result, is never returned.
+    p2_result = await world.service.result(world.purchases._order(rows["p-2"]))
+    assert p2_result["content"] == "another synthetic answer"
+    for rewrite in (
+        lambda _: dict(p2_result),
+        lambda a: {**a, "result_ref": p2_result["result_ref"],
+                   "content": p2_result["content"]},
+        *ANSWER_REWRITES.values(),
+        _with(content=None),
+        _with(outcome="in_progress"),
+    ):
+        service.rewrites["result"] = [rewrite]
+        before = snapshot_balance(world.store), snapshot_auth(world.auth)
+        err = await verb_error(world, "purchase_result", alice, "p-1")
+        assert err.code == "service_unavailable"
+        assert (snapshot_balance(world.store), snapshot_auth(world.auth)) == before
+    got = await verb(world, "purchase_result", alice, "p-1")
+    assert got == {"request_id": "p-1", "result_ref": p1["result_ref"], "content": ANSWER}
+    assert_consistent(world)
+
+
+async def test_record_with_unbound_fulfillment_reference_is_never_settled(world):
+    world.service.faults["fulfill"] = ["down"]
+    assert (await buy(world, world.alice, "p-1"))["state"] == "claimed"
+    # Corrupt the record (test-only: the guard is dropped in this disposable
+    # database to do so).
+    with transaction(world.store.db) as conn:
+        conn.execute("DROP TRIGGER purchase_requests_identity_immutable")
+        conn.execute("UPDATE purchase_requests SET fulfillment_id = ? WHERE request_id = 'p-1'",
+                     (OTHER_FID,))
+    for _ in range(2):
+        assert (await world.purchases.reconcile())["unresolved"] == 1
+    # The service was never asked; nothing charged or released.
+    assert snapshot_service(world.service) == {"fulfillments": [], "results": []}
+    assert world.service.work_runs == []
+    _assert_still_claimed(world)
+    assert bal(world, "wallet-a") == (10 * UNIT, PRICE, 10 * UNIT - PRICE)
+    assert _ops(world, "capture", "void") == 0
+    checked = world.purchases.verify_purchases()
+    assert not checked["ok"]
+    assert any("not bound" in p for p in checked["problems"])
+
+
+# --------------------------------------------------------------------------
+# Durable purchased results
+# --------------------------------------------------------------------------
+
+
+async def test_purchased_results_are_durable_and_bound_to_their_fulfillment(world):
+    alice = world.alice
+    done = await buy(world, alice, "p-1")
+    assert (await buy(world, alice, "p-2", ref="q-empty"))["state"] == "failed"
+    world.service.faults["fulfill"] = ["crash_before_work"]
+    assert (await buy(world, alice, "p-3"))["state"] == "claimed"
+    fid = {rid: world.purchases._row(alice.account_id, rid)["fulfillment_id"]
+           for rid in ("p-1", "p-2", "p-3")}
+    now = utc_now()
+    insert_result = ("INSERT INTO results (result_ref, fulfillment_id, content, created_at) "
+                     "VALUES ('res_injected', ?, 'x', ?)")
+    insert_fulfillment = (
+        "INSERT INTO fulfillments (fulfillment_id, order_digest, offer_id, request_ref, "
+        "state, result_ref, reason, created_at, updated_at) "
+        "VALUES (?, 'digest', 'offer-basic', 'q-known', ?, ?, ?, ?, ?)"
+    )
+    before = snapshot_service(world.service)
+    for sql, params in (
+        # Stored results can be neither deleted nor changed nor moved.
+        ("DELETE FROM results", ()),
+        ("UPDATE results SET content = 'x'", ()),
+        ("UPDATE results SET fulfillment_id = ?", (fid["p-3"],)),
+        ("UPDATE results SET result_ref = 'res_other'", ()),
+        # A result only for a started fulfillment, one per fulfillment.
+        (insert_result, (fid["p-1"], now)),
+        (insert_result, (fid["p-2"], now)),
+        (insert_result, (OTHER_FID, now)),
+        # Success only with this fulfillment's own stored result.
+        ("UPDATE fulfillments SET state = 'succeeded', result_ref = ? "
+         "WHERE fulfillment_id = ?", (done["result_ref"], fid["p-3"])),
+        ("UPDATE fulfillments SET state = 'succeeded', result_ref = 'res_missing' "
+         "WHERE fulfillment_id = ?", (fid["p-3"],)),
+        # A started fulfillment's identity and order are fixed.
+        ("UPDATE fulfillments SET request_ref = 'q-other' WHERE fulfillment_id = ?",
+         (fid["p-3"],)),
+        ("UPDATE fulfillments SET offer_id = 'offer-other' WHERE fulfillment_id = ?",
+         (fid["p-3"],)),
+        ("UPDATE fulfillments SET order_digest = 'x' WHERE fulfillment_id = ?", (fid["p-3"],)),
+        # A fulfillment is recorded as started first, never with an outcome.
+        (insert_fulfillment, ("ful_" + "1" * 40, "succeeded", done["result_ref"], None, now, now)),
+        (insert_fulfillment, ("ful_" + "2" * 40, "failed", None, "no_result", now, now)),
+        # Final outcomes and records stay.
+        ("UPDATE fulfillments SET result_ref = 'res_other' WHERE fulfillment_id = ?",
+         (fid["p-1"],)),
+        ("DELETE FROM fulfillments WHERE fulfillment_id = ?", (fid["p-3"],)),
+    ):
+        with pytest.raises(sqlite3.DatabaseError):
+            with transaction(world.service.db) as conn:
+                conn.execute(sql, params)
+    assert snapshot_service(world.service) == before
+
+    # The legitimate paths are unaffected: recovery without a stored result
+    # is a confirmed failure, and the paid result is still returned.
+    assert world.service.recover() == 1
+    assert (await world.purchases.reconcile())["resolved"] == 1
+    view = await verb(world, "purchase_status", alice, "p-3")
+    assert (view["state"], view["reason"]) == ("failed", "interrupted")
+    got = await verb(world, "purchase_result", alice, "p-1")
+    assert (got["result_ref"], got["content"]) == (done["result_ref"], ANSWER)
+    assert_consistent(world)
+
+
+def test_existing_service_database_gains_the_result_guards(tmp_path):
+    path = tmp_path / "svc.db"
+    guards = {"results_no_delete", "results_for_started_fulfillment",
+              "fulfillments_start_only", "fulfillments_identity_immutable",
+              "fulfillments_success_has_own_result"}
+
+    def triggers(svc):
+        return {r[0] for r in svc.db.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'trigger'")}
+
+    svc = SyntheticFulfillmentService(path, service_id=SVC, offers={}, catalog={})
+    assert guards <= triggers(svc)
+    with transaction(svc.db) as conn:
+        for name in guards:
+            conn.execute(f"DROP TRIGGER {name}")
+    svc.close()
+    reopened = SyntheticFulfillmentService(path, service_id=SVC, offers={}, catalog={})
+    try:
+        assert guards <= triggers(reopened)
+    finally:
+        reopened.close()
 
 
 # --------------------------------------------------------------------------

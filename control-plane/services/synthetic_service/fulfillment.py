@@ -22,6 +22,19 @@ Fulfillment contract (service side)
   and the work is not attempted again.
 * `result(order)` returns the stored result of a `succeeded` fulfillment.
   Only the coordinator calls it, and only after the price was captured.
+* Correlation: every `fulfill` and `result` answer about a recorded
+  fulfillment carries its `fulfillment_id` and the stored `order_digest`
+  (common/purchase_intent.py). The coordinator applies an answer only if
+  both equal what it computes from its own record; anything else stays
+  unresolved (nothing charged, nothing released).
+
+Durable records (enforced by triggers, not only by this code):
+* a fulfillment is created only as `started`; it becomes `succeeded` only
+  with a stored result of that same fulfillment; its outcome, identity and
+  order are final once recorded; it is never deleted;
+* a result is stored only for a `started` fulfillment, under exactly that
+  fulfillment's id (one result per fulfillment); it is never modified or
+  deleted.
 
 The service checks the offer against its own configuration (`offers`:
 offer id -> (asset, price)), so a purchase priced differently from what the
@@ -35,15 +48,16 @@ result is stored but not yet marked `succeeded`).
 
 from __future__ import annotations
 
-import hashlib
-import json
 import secrets
 import sqlite3
 from pathlib import Path
 from typing import Any
 
 from common.dbutil import connect, transaction, utc_now
+from common.purchase_intent import ORDER_FIELDS, order_digest
 from common.sockrpc import RpcError
+
+__all__ = ["ORDER_FIELDS", "SCHEMA", "SyntheticFulfillmentService", "order_digest"]
 
 SCHEMA = (
     """
@@ -84,19 +98,47 @@ SCHEMA = (
     CREATE TRIGGER IF NOT EXISTS results_immutable BEFORE UPDATE ON results
     BEGIN SELECT RAISE(ABORT, 'results are immutable'); END
     """,
+    # Added additively (IF NOT EXISTS): existing databases gain them on open.
+    """
+    CREATE TRIGGER IF NOT EXISTS results_no_delete BEFORE DELETE ON results
+    BEGIN SELECT RAISE(ABORT, 'results cannot be deleted'); END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS results_for_started_fulfillment
+    BEFORE INSERT ON results
+    WHEN NOT EXISTS (
+        SELECT 1 FROM fulfillments
+        WHERE fulfillment_id = NEW.fulfillment_id AND state = 'started'
+    )
+    BEGIN SELECT RAISE(ABORT, 'a result needs a started fulfillment'); END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS fulfillments_start_only
+    BEFORE INSERT ON fulfillments
+    WHEN NEW.state != 'started' OR NEW.result_ref IS NOT NULL OR NEW.reason IS NOT NULL
+    BEGIN SELECT RAISE(ABORT, 'a fulfillment is recorded as started first'); END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS fulfillments_identity_immutable
+    BEFORE UPDATE OF fulfillment_id, order_digest, offer_id, request_ref, created_at
+    ON fulfillments
+    WHEN NEW.fulfillment_id IS NOT OLD.fulfillment_id
+      OR NEW.order_digest IS NOT OLD.order_digest
+      OR NEW.offer_id IS NOT OLD.offer_id
+      OR NEW.request_ref IS NOT OLD.request_ref
+      OR NEW.created_at IS NOT OLD.created_at
+    BEGIN SELECT RAISE(ABORT, 'fulfillment identity is immutable'); END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS fulfillments_success_has_own_result
+    BEFORE UPDATE ON fulfillments
+    WHEN NEW.state = 'succeeded' AND NOT EXISTS (
+        SELECT 1 FROM results
+        WHERE result_ref = NEW.result_ref AND fulfillment_id = NEW.fulfillment_id
+    )
+    BEGIN SELECT RAISE(ABORT, 'success needs a stored result of this fulfillment'); END
+    """,
 )
-
-ORDER_FIELDS = (
-    "fulfillment_id", "service_id", "offer_id", "request_ref",
-    "asset_code", "amount", "beneficiary_account_id",
-)
-
-
-def order_digest(order: dict[str, Any]) -> str:
-    body = {k: order[k] for k in ORDER_FIELDS}
-    return hashlib.sha256(
-        json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
-    ).hexdigest()
 
 
 class SyntheticFulfillmentService:
@@ -136,11 +178,14 @@ class SyntheticFulfillmentService:
 
     @staticmethod
     def _answer(row: sqlite3.Row) -> dict[str, Any]:
+        """The recorded outcome, correlated with the fulfillment and order it
+        belongs to."""
+        bound = {"fulfillment_id": row["fulfillment_id"], "order_digest": row["order_digest"]}
         if row["state"] == "started":
-            return {"outcome": "in_progress"}
+            return {"outcome": "in_progress", **bound}
         if row["state"] == "succeeded":
-            return {"outcome": "succeeded", "result_ref": row["result_ref"]}
-        return {"outcome": "failed", "reason": row["reason"]}
+            return {"outcome": "succeeded", "result_ref": row["result_ref"], **bound}
+        return {"outcome": "failed", "reason": row["reason"], **bound}
 
     def _finish(self, fulfillment_id: str, state: str, *, result_ref: str | None = None,
                 reason: str | None = None) -> None:
@@ -248,7 +293,11 @@ class SyntheticFulfillmentService:
         if row["state"] != "succeeded":
             return self._answer(row)
         stored = self.db.execute(
-            "SELECT content FROM results WHERE result_ref = ?", (row["result_ref"],)
+            "SELECT content FROM results WHERE result_ref = ? AND fulfillment_id = ?",
+            (row["result_ref"], row["fulfillment_id"]),
         ).fetchone()
-        return {"outcome": "succeeded", "result_ref": row["result_ref"],
-                "content": stored["content"]}
+        if stored is None:
+            # Not reachable through the triggers; never answer with a result
+            # that is not this fulfillment's own.
+            raise RpcError("unavailable", "stored result missing")
+        return {**self._answer(row), "content": stored["content"]}

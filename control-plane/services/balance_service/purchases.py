@@ -33,12 +33,16 @@ Protocol (durable on each side; no network wait inside a SQLite transaction)
 4. Auth `purchase_claim`: the single-use authorization ordering point, AFTER
    funds and authority are reserved and BEFORE fulfillment may begin.
    -> `claimed`, or `denied` (then the hold is voided).
-5. Service `fulfill(order)`, idempotent per fulfillment reference:
+5. Service `fulfill(order)`, idempotent per fulfillment reference. Only
+   an answer of the exact expected shape that names this purchase's
+   `fulfillment_id` (re-derived from the stored intent) and `order_digest`
+   is applied; a malformed or mismatched one is treated like no answer:
    * `succeeded` + result reference (durably stored by the service first):
      capture the whole hold, with the state change -> `completed` (charged);
    * `failed` (confirmed: no result, unsupported, interrupted): void the
      hold, with the state change -> `failed` (not charged);
-   * `in_progress`, no answer, timeout, error: nothing changes. The hold
+   * `in_progress`, no answer, timeout, error, a malformed answer or one
+     for another fulfillment or order: nothing changes. The hold
      stays, nothing is charged or released, and the work is not re-run:
      asking again only returns what the service recorded.
 6. Auth `purchase_complete` (charged) or `purchase_release` (not charged:
@@ -78,6 +82,7 @@ from common.purchase_intent import (
     InvalidPurchaseIntent,
     fulfillment_id,
     normalize_purchase_intent,
+    order_digest,
     purchase_digest,
 )
 from common.sockrpc import CallContext, RpcError, RpcServer, UidPolicy
@@ -131,11 +136,25 @@ _REASON_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _COMMON_ARGS = frozenset({"token", "source_ip"})
 _SUBMIT_ARGS = ("request_id", "from_account_id", "offer_id", "request_ref")
 
+#: Every service answer names the fulfillment and order it is about.
+_CORRELATION_KEYS = frozenset({"outcome", "fulfillment_id", "order_digest"})
+#: The exact shape of each fulfillment answer the coordinator acts on (or,
+#: for `in_progress`, deliberately does not). Anything else is malformed.
+_FULFILL_ANSWER_KEYS = {
+    "succeeded": _CORRELATION_KEYS | {"result_ref"},
+    "failed": _CORRELATION_KEYS | {"reason"},
+    "in_progress": _CORRELATION_KEYS,
+}
+_RESULT_ANSWER_KEYS = _CORRELATION_KEYS | {"result_ref", "content"}
+
 
 class FulfillmentService(Protocol):
     """What the coordinator needs from a trusted service (see
     services/synthetic_service/fulfillment.py for the contract). Both calls
-    raise RpcError when the outcome is unknown."""
+    raise RpcError when the outcome is unknown. Every answer about a
+    recorded fulfillment carries its `fulfillment_id` and `order_digest`
+    (common/purchase_intent.py); an answer whose correlation or shape does
+    not match exactly is never applied."""
 
     service_id: str
 
@@ -390,6 +409,33 @@ class BalancePurchases:
             "amount": row["amount"],
             "beneficiary_account_id": row["beneficiary_account_id"],
         }
+
+    def _bound_order(self, row: sqlite3.Row) -> tuple[dict[str, Any], str] | None:
+        """The order and its digest, only if the record's fulfillment
+        reference is the one derived from its own intent. None otherwise:
+        the service is not asked and nothing is applied."""
+        try:
+            expected = fulfillment_id(self._intent(row))
+        except InvalidPurchaseIntent:
+            expected = None
+        if expected is None or row["fulfillment_id"] != expected:
+            log.critical("purchase %s: fulfillment reference not bound to the intent; "
+                         "held for review", row["request_id"])
+            return None
+        order = self._order(row)
+        return order, order_digest(order)
+
+    @staticmethod
+    def _correlated(
+        answer: object, keys: frozenset[str], fid: str, digest: str,
+    ) -> bool:
+        """The answer has exactly `keys` and names this fulfillment and order."""
+        return (
+            isinstance(answer, dict)
+            and set(answer) == keys
+            and answer["fulfillment_id"] == fid
+            and answer["order_digest"] == digest
+        )
 
     @staticmethod
     def _transition_in(
@@ -660,43 +706,62 @@ class BalancePurchases:
 
     async def _fulfill(self, row: sqlite3.Row) -> bool:
         """Ask the service (idempotent per fulfillment reference) and apply a
-        CONFIRMED outcome only. Anything else leaves the hold untouched."""
+        CONFIRMED outcome only, and only if the answer is well formed and
+        names exactly this purchase's fulfillment and order. Anything else
+        (unknown, in progress, malformed, uncorrelated) leaves the hold
+        untouched: nothing is charged and nothing is released."""
         service = self.services.get(row["service_id"])
         if service is None:
             log.error("purchase %s: service %s not registered; held for review",
                       row["request_id"], row["service_id"])
             return False
+        bound = self._bound_order(row)
+        if bound is None:
+            return False
+        order, digest = bound
+        fid = order["fulfillment_id"]
         try:
-            answer = await service.fulfill(self._order(row))
+            # A copy: what the service does with it cannot change what the
+            # answer is checked against.
+            answer = await service.fulfill(dict(order))
         except RpcError as exc:
             log.warning("purchase %s: fulfillment outcome unknown (%s); hold kept",
                         row["request_id"], exc.code)
             return False
         outcome = answer.get("outcome") if isinstance(answer, dict) else None
+        keys = _FULFILL_ANSWER_KEYS.get(outcome) if isinstance(outcome, str) else None
+        if keys is None:
+            log.critical("purchase %s: service answered %r; state kept for review",
+                         row["request_id"], outcome if isinstance(outcome, str) else None)
+            return False
+        if not self._correlated(answer, keys, fid, digest):
+            log.critical("purchase %s: fulfillment answer malformed or for another "
+                         "fulfillment; state kept for review", row["request_id"])
+            return False
         if outcome == "succeeded":
-            result_ref = answer.get("result_ref")
+            result_ref = answer["result_ref"]
             if not isinstance(result_ref, str) or not ID_RE.fullmatch(result_ref):
                 log.critical("purchase %s: success without a valid result reference; kept",
                              row["request_id"])
                 return False
-            return self._settle(row, result_ref)
+            return self._settle(row, fid, result_ref)
         if outcome == "failed":
-            reason = answer.get("reason")
+            reason = answer["reason"]
             if not isinstance(reason, str) or not _REASON_RE.fullmatch(reason):
-                reason = "fulfillment_failed"
-            return self._fail(row, reason)
-        if outcome != "in_progress":
-            log.critical("purchase %s: service answered %r; state kept for review",
-                         row["request_id"], outcome)
-        return False
+                log.critical("purchase %s: failure without a valid reason; kept",
+                             row["request_id"])
+                return False
+            return self._fail(row, fid, reason)
+        return False  # in_progress: the outcome is not known yet
 
-    def _settle(self, row: sqlite3.Row, result_ref: str) -> bool:
+    def _settle(self, row: sqlite3.Row, fid: str, result_ref: str) -> bool:
         """Capture the whole hold and record the result reference, in one
-        transaction, after the service durably confirmed success."""
+        transaction, after the service durably confirmed success for
+        fulfillment `fid` (checked again against the record here)."""
         caller = TrustedCaller(row["account_id"])
         refs = {
             "purchase_request": row["request_id"], "offer": row["offer_id"],
-            "fulfillment": row["fulfillment_id"], "result": result_ref,
+            "fulfillment": fid, "result": result_ref,
         }
         try:
             with transaction(self.store.db) as conn:
@@ -706,6 +771,10 @@ class BalancePurchases:
                 ).fetchone()
                 if current["state"] != "claimed":
                     return True
+                if current["fulfillment_id"] != fid:
+                    log.critical("purchase %s: success is for another fulfillment; kept",
+                                 row["request_id"])
+                    return False
                 receipt = self.store._run_in(conn, caller, *self.store._capture_plan(
                     caller, _op_request_id(row["request_id"], "capture"),
                     hold_id=current["hold_id"], amount=current["amount"], refs=refs,
@@ -720,9 +789,10 @@ class BalancePurchases:
                          row["request_id"], exc_info=True)
             return False
 
-    def _fail(self, row: sqlite3.Row, reason: str) -> bool:
+    def _fail(self, row: sqlite3.Row, fid: str, reason: str) -> bool:
         """Void the hold and make the record `failed`, in one transaction,
-        after the service durably confirmed it did not fulfill."""
+        after the service durably confirmed it did not fulfill `fid`
+        (checked again against the record here)."""
         with transaction(self.store.db) as conn:
             current = conn.execute(
                 "SELECT * FROM purchase_requests WHERE account_id = ? AND request_id = ?",
@@ -730,6 +800,10 @@ class BalancePurchases:
             ).fetchone()
             if current["state"] != "claimed":
                 return True
+            if current["fulfillment_id"] != fid:
+                log.critical("purchase %s: failure is for another fulfillment; kept",
+                             row["request_id"])
+                return False
             void_id = self._void_in(conn, current)
             if not self._transition_in(conn, current, "claimed", "failed",
                                        reason=reason, void_operation_id=void_id):
@@ -858,18 +932,23 @@ class BalancePurchases:
         service = self.services.get(row["service_id"])
         if service is None:
             raise RpcError("service_unavailable")
+        bound = self._bound_order(row)
+        if bound is None:
+            raise RpcError("service_unavailable")
+        order, digest = bound
         try:
-            answer = await service.result(self._order(row))
+            answer = await service.result(dict(order))
         except RpcError:
             raise RpcError("service_unavailable") from None
         if (
-            not isinstance(answer, dict)
-            or answer.get("outcome") != "succeeded"
-            or answer.get("result_ref") != row["result_ref"]
-            or not isinstance(answer.get("content"), str)
+            not self._correlated(answer, _RESULT_ANSWER_KEYS,
+                                 order["fulfillment_id"], digest)
+            or answer["outcome"] != "succeeded"
+            or answer["result_ref"] != row["result_ref"]
+            or not isinstance(answer["content"], str)
         ):
             log.critical("purchase %s: service result does not match the settled "
-                         "reference", request_id)
+                         "fulfillment and reference", request_id)
             raise RpcError("service_unavailable")
         return {
             "request_id": row["request_id"],
