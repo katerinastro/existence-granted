@@ -261,6 +261,23 @@ class AuthClient:
     async def usage_summary(self) -> dict[str, Any]:
         return await self._rpc.call("usage_summary")
 
+    #: Internal transfer authority verbs (Balance uid only, opt-in).
+    TRANSFER_VERBS = frozenset({
+        "transfer_reserve", "transfer_claim", "transfer_cancel", "transfer_complete",
+    })
+
+    async def transfer_call(self, verb: str, **args: Any) -> dict[str, Any]:
+        """One step of the internal transfer protocol.
+
+        Unlike `reserve`, a failure is RAISED, never turned into a denial:
+        a timeout or lost reply means the outcome is unknown, and the caller
+        must keep its durable state (and any hold) until it asks again and
+        gets an answer.
+        """
+        if verb not in self.TRANSFER_VERBS:
+            raise ValueError(f"not a transfer verb: {verb!r}")
+        return await self._rpc.call(verb, **args)
+
     # -- owner verbs -----------------------------------------------------
     # These exist on the shared client for convenience, but calling them from a
     # service uid fails: authorisation is the auth service's peer-uid check, not

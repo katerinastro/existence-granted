@@ -1,17 +1,19 @@
 # Balance & Transactions (Phase 1: local store)
 
-**Status: Phase 1 store, plus opt-in Trusted Log delivery
-and opt-in, read-only account reads bound to Account &
-Authority identity (synthetic integration only), awaiting
-test run and owner review (December 15, 2026).** No
-monetary operation is reachable through Account &
-Authority. Not integrated with the Gateway. Not
-production-ready. Not deployed.
+**Status: Phase 1 store, plus opt-in Trusted Log delivery,
+opt-in read-only account reads, and an opt-in internal
+account-to-account transfer bound to Account & Authority
+identity, permission and limits (synthetic integration
+only), awaiting test run and owner review (December 16,
+2026).** Not integrated with the Gateway. Not
+production-ready. Not deployed. Nothing enables or starts
+the transfer interface.
 
 Code: `control-plane/services/balance_service/`.
 Tests: `tests/test_balance_store.py`,
 `tests/test_balance_log_integration.py`,
-`tests/test_balance_account_reads.py`.
+`tests/test_balance_account_reads.py`,
+`tests/test_balance_transfers.py`.
 
 ## What exists
 
@@ -387,6 +389,206 @@ no token is issued automatically.
   plain strings; nothing checks that they are Auth
   account ids.
 
+### Internal transfers (opt-in)
+
+`transfers.py` lets an account move an exact number of
+subunits from one of its own agent wallets to another agent
+wallet of the same asset. It is internal (unix socket,
+explicitly named caller roles), off by default, and nothing
+in the repository starts it. Auth's half is in
+`auth_service/transfer_authority.py` and `AuthStore`.
+
+**Who decides what.**
+
+- Account & Authority decides identity, permission and
+  limits. The caller presents a `balance_transfer` token
+  (prefix `cpbtx_`, owner-issued, bound to an account and
+  execution, never minted by token refresh). A
+  `balance_read` token is never accepted. Only the
+  `account_id`, `execution_id` and `token_id` returned by
+  `introspect` are used; no argument can name them.
+- Balance decides funds. The paying wallet must be an
+  `agent` wallet whose `owner_ref` is that account; the
+  recipient must be an `agent` wallet of the same asset.
+  Available funds must cover the amount. No overdraft,
+  credit, minting or negative balance is possible: money
+  moves only through the existing `hold` and `capture` (or
+  `void`) operations, with their receipts and events.
+
+**Permission and limits.** The owner creates a transfer
+grant with `create_grant` (`capability: balance_transfer`,
+`account_id`, `asset_code`, `max_total_subunits`, optional
+`max_invocations` and `expires_in_days`).
+
+- `max_total_subunits` is required: an exact integer of
+  subunits of that one asset, the most the grant may ever
+  authorize. Reserved, claimed and completed transfers
+  count; denied and cancelled ones do not.
+- A USD ceiling (`max_spend_usd`), delegation
+  (`delegatable`, `delegate_grant`) and a non-empty scope
+  are refused when the grant is created. A transfer grant
+  of any other form (written by another path) is refused at
+  use (`unsupported_grant`), never used with a limit
+  ignored. Legacy USD limits are never read as monetary
+  limits.
+- Invocations are consumed at reservation, as for other
+  grants. Expiry and revocation bind.
+- There is no automatic entitlement, no standing transfer
+  capability, and no per-transfer owner approval.
+
+**Intent and request id.** A request id is scoped to the
+verified paying account. It is bound to a digest
+(`common/transfer_intent.py`) of the whole intent: account,
+execution, capability, payer wallet, recipient wallet, asset
+and amount. The same id with the same intent is a retry; the
+same id with anything changed is `conflict`, on both sides.
+A fresh token of the same execution is the same intent;
+another execution is another intent. Request ids are 1 to 96
+characters from `A-Z a-z 0-9 _ . -`.
+
+**Protocol.** No network wait happens inside a SQLite
+transaction, and no distributed commit is used. Each side
+writes its own durable state:
+
+| Step | Where | Effect |
+|---|---|---|
+| 1 | Balance | Record the intent (`reserving`). |
+| 2 | Auth `transfer_reserve` | Durable authorization reservation against the grant, **before** any hold. Checks: not frozen, token valid for this account and execution, supported grant with room. → `reserved`, or `denied` (not recorded by Auth). |
+| 3 | Balance | Place the hold and record `held`, in one transaction. |
+| 4 | Auth `transfer_claim` | **The authorization ordering point**, after funds are held and before capture. Single-use. Re-checks freeze, the reserving token and its binding, and the grant. → `claimed`, or `denied` (durable). |
+| 5 | Balance | Capture the whole hold and record `completed`, in one transaction: one debit of the payer, one credit of the recipient, exactly the amount. |
+| 6 | Auth `transfer_complete` | Records the capture operation id (bookkeeping only). |
+
+A freeze, revocation (grant, execution, tokens) or expiry
+committed before the claim denies it, and the hold is then
+voided. A claim already made stands: reconciliation
+completes it even after a later freeze. A claim is for one
+intent only.
+
+**States** (Balance, `transfer_requests`): `reserving` →
+`reserved` → `held` → `claimed` → `completed`;
+`reserving`/`held` → `denied`; `reserving`/`reserved`/`held`
+→ `cancelling` → `cancelled` | `denied` | `claimed`.
+Database triggers allow only these transitions, keep the
+intent immutable, set links (reservation, hold, capture,
+void) once, and refuse deletion. Auth's
+`transfer_authorizations` allows only `reserved` →
+`claimed` | `cancelled` | `denied` and `claimed` →
+`completed`, with the same protections.
+
+**Unknown outcomes and recovery.**
+
+- A failed, timed-out or unanswered Auth call changes
+  nothing on the Balance side: the state, and any hold,
+  stay as they are. Every Auth step is idempotent, so the
+  step is asked again: by resubmitting the same request,
+  by a cancellation, or by `reconcile()`.
+- A hold or a reservation is released only after Auth has
+  durably answered `denied` or `cancelled` for that intent.
+  Nothing is released because a reply was lost, and nothing
+  expires on a timer (the legacy reservation sweep does not
+  touch transfer reservations).
+- `reconcile()` drives every unresolved request from
+  durable state after a restart or outage. It needs no
+  token: Auth re-checks the stored reservation's own
+  credential at the claim, so recovery can complete an
+  authorized transfer or release a denied one, never
+  authorize a new one.
+- If the hold is refused (funds left after the intent was
+  recorded), the authority reservation is cancelled first
+  (`cancelling`) and then the record is final
+  (`cancelled`, reason `insufficient_funds`).
+- `verify_transfers()` checks each record against the
+  ledger (complements `verify()`).
+
+**Cancellation.** Only before the claim. Balance first asks
+Auth to cancel the reservation; only then is the hold voided.
+If Auth never saw the request, it writes a `cancelled`
+tombstone bound to the intent, so a late reservation can
+never revive it. If the claim already happened, the transfer
+completes instead.
+
+**Verbs** (`build_transfer_server`; arguments `token`,
+`source_ip`, plus):
+
+| Verb | Arguments | Effect |
+|---|---|---|
+| `transfer_submit` | `request_id`, `from_account_id`, `to_account_id`, `asset_code`, `amount` | Start or continue a transfer; returns its state |
+| `transfer_status` | `request_id` | Current state of one of the caller's transfers (read-only) |
+| `transfer_cancel` | `request_id` | Cancel if not yet claimed |
+
+The answer has `request_id`, `state`, `final`, payer and
+recipient wallet ids, `asset_code`, `precision`, `amount`
+(exact integer), `reason`, `hold_id`, `operation_id`
+(capture) and `void_operation_id`. Never: account, execution,
+token, reservation, grant or digest. A non-final state means
+an answer is still outstanding. Errors: `unauthorized`,
+`auth_unavailable`, `not_found` (unknown, or not the
+caller's wallet or request), `bad_request`, `conflict`,
+`invalid_recipient`, `insufficient_funds` (nothing
+recorded), `balance_unavailable`, `denied`. Denials of
+authority (`no_active_grant`, `grant_exhausted`,
+`unsupported_grant`, `frozen`, `invalid_credential`,
+`grant_inactive`) are final states, not errors.
+
+**Privacy.** Balances and receipts stay private and free:
+the paying account reads them through account reads (the
+capture receipt has category `transfer` and the reference
+`transfer_request`). Auth's audit events
+(`auth.transfer_reserved`, `_claimed`, `_denied`,
+`_cancelled`, `_completed`) carry identifiers and state only:
+no amount, wallet or asset.
+
+**Enablement.** Off unless configured explicitly, for both
+the Balance process and Auth:
+
+    service_users:
+      balance: <unix user the Balance process runs as>
+    balance:
+      account_transfers: true
+
+The flag must be the boolean `true` (read by
+`common.config.balance_account_transfers_enabled`). With it,
+and only with it: the owner may issue `balance_transfer`
+tokens and create transfer grants; the Balance uid may
+introspect `balance_transfer` tokens and call
+`transfer_reserve`, `transfer_claim`, `transfer_cancel` and
+`transfer_complete` (no other uid may). Without it, those
+verbs do not exist and `introspect` answers
+`capability_not_enabled`. In production the Balance uid must
+be exclusive (checked by both sides) and be the uid the
+process runs as; `build_transfer_server` caller roles must be
+named and exclusive, as for reads. The coordinator needs a
+writable store connection; the read interface keeps its
+read-only one.
+
+**Schema.** Balance schema version 2 adds
+`transfer_requests` (migrated additively from version 1;
+older code refuses to open version 2). Auth adds
+`transfer_grant_limits` and `transfer_authorizations` with
+`CREATE TABLE IF NOT EXISTS`; its schema version (7) is
+unchanged.
+
+**Limits of this step and remaining gates.**
+
+- If transfers are switched off (or Auth is unreachable)
+  while a transfer is in flight, its hold stays held until
+  Auth answers again; nothing releases it. Operators must
+  run `reconcile()`; nothing schedules it.
+- A transfer whose reserving token expires or is revoked
+  before the claim is denied, even if the caller retries
+  with a fresh token.
+- No owner RPC verb reports transfer limits yet
+  (`AuthStore.transfer_limits` is in-process only), and
+  `grants` shows no subunit figures.
+- No listing of an account's transfers, no history.
+- Development mode (one shared uid) shows the plumbing,
+  not isolation; uid rules are tested with synthetic uids.
+- Deployment gates are unchanged: independent emergency
+  enforcement (existence-granted issue #13), incurred-cost
+  reconciliation, provisioning of the Balance user, owner
+  approval of activation.
+
 ### Future production provisioning (not done)
 
 Nothing below has been created or deployed. Before this
@@ -418,18 +620,22 @@ Its capability and ownership checks only limit what each
 caller may do. They are not authentication or
 authorization security. For account-scoped reads, the
 context is built from Auth-verified identity (see
-"Account-scoped reads"). For every other method, verified
-identity and authorization must still come from a future
-service boundary.
+"Account-scoped reads"). For internal transfers, it is
+built from Auth-verified identity, and every hold and
+capture is authorized by Auth first (see "Internal
+transfers"). For every other method, verified identity and
+authorization must still come from a future service
+boundary.
 
 ## Not in this phase
 
 - RPC or network access (beyond the opt-in log
   delivery and the opt-in read interface), deployment,
   provisioned service users
-- any monetary operation through Auth or the Gateway:
-  transfer, funding, hold, capture or settlement APIs;
-  spend grants or new spending authorization
+- any monetary operation through the Gateway, and any
+  monetary operation through Auth other than the opt-in
+  internal transfer above: funding, settlement or paid
+  service APIs; spend grants other than transfer grants
 - agent-facing or external endpoints for reads; choosing
   the internal caller of the read interface
 - an owner-facing status verb for delivery
@@ -447,8 +653,8 @@ service boundary.
 - **Verified caller identity and authorization** at the
   service boundary (Account & Authority) before any
   setup or monetary method is reachable from outside
-  the store. Account-scoped reads have it (opt-in);
-  nothing else does.
+  the store. Account-scoped reads and internal transfers
+  have it (opt-in); nothing else does.
 - **Next steps for reads**, each needing separate
   approval: naming the internal caller (a future
   gateway) and its uid; provisioning the Balance user
