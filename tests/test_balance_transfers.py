@@ -45,6 +45,7 @@ from services.balance_service.store import (
     CAP_ISSUE,
     CAP_SETUP,
     CAP_SYSTEM,
+    SCHEMA_VERSION,
     BalanceStore,
     TrustedCaller,
 )
@@ -1328,12 +1329,14 @@ def test_version_2_balance_database_gains_the_reconcile_cursor(tmp_path):
     store = BalanceStore(path)
     store.define_asset(ADMIN, ASSET)
     with transaction(store.db) as conn:
+        for table in ("purchase_reconcile_cursor", "purchase_requests", "purchase_offers"):
+            conn.execute(f"DROP TABLE {table}")  # version 4
         conn.execute("DROP TABLE transfer_reconcile_cursor")
         conn.execute("PRAGMA user_version = 2")
     store.close()
     reopened = BalanceStore(path)
     try:
-        assert reopened.db.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert reopened.db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
         assert reopened.db.execute(
             "SELECT COUNT(*) FROM transfer_reconcile_cursor"
         ).fetchone()[0] == 0
@@ -1468,12 +1471,14 @@ def test_version_1_balance_database_gains_transfers(tmp_path):
         conn.execute("DROP INDEX ix_transfer_requests_state")
         conn.execute("DROP TABLE transfer_requests")
         conn.execute("DROP TABLE transfer_reconcile_cursor")
+        for table in ("purchase_reconcile_cursor", "purchase_requests", "purchase_offers"):
+            conn.execute(f"DROP TABLE {table}")  # version 4
         conn.execute("PRAGMA user_version = 1")
     store.close()
 
     reopened = BalanceStore(path)
     try:
-        assert reopened.db.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert reopened.db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
         assert reopened.db.execute("SELECT COUNT(*) FROM transfer_requests").fetchone()[0] == 0
         assert reopened.db.execute(
             "SELECT COUNT(*) FROM transfer_reconcile_cursor"

@@ -263,6 +263,34 @@ def balance_account_transfers_enabled(config: Config) -> bool:
     return section.get(BALANCE_TRANSFERS_FLAG) is True
 
 
+#: Where the fixed-price purchase opt-in lives: `balance.account_purchases`.
+BALANCE_PURCHASES_FLAG = "account_purchases"
+
+#: The dedicated token capability for fixed-price purchases from a trusted
+#: internal service. Owner-issued only, and only while purchases are enabled;
+#: never minted by token refresh. Distinct from BALANCE_READ_CAPABILITY and
+#: BALANCE_TRANSFER_CAPABILITY: neither of those can buy anything, and a
+#: purchase token can neither read balances nor transfer. See
+#: docs/balance-and-transactions.md, "Fixed-price purchases".
+BALANCE_PURCHASE_CAPABILITY = "balance_purchase"
+
+
+def balance_account_purchases_enabled(config: Config) -> bool:
+    """True only when fixed-price purchases are switched on.
+
+    Same shape as balance_account_transfers_enabled: the optional Balance
+    role is configured (`service_users.balance`) and
+    `balance.account_purchases` is the boolean `true`. Anything else answers
+    False. Never raises.
+    """
+    if not config.has_role(Role.BALANCE):
+        return False
+    section = config.raw.get(BALANCE_SECTION)
+    if not isinstance(section, dict):
+        return False
+    return section.get(BALANCE_PURCHASES_FLAG) is True
+
+
 def tls_options(config: Config, host: str) -> dict[str, Any]:
     tls = config.section("tls")
     credentials_dir = os.environ.get("CREDENTIALS_DIRECTORY")

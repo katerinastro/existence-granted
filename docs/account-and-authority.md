@@ -386,6 +386,58 @@ an unknown capability for tokens and grants, and the
 transfer verbs do not exist. This service still never sees
 balances; Balance never decides permission.
 
+### Fixed-price purchase authorization (opt-in)
+
+Off by default. When `service_users.balance` is set and
+`balance.account_purchases` is the boolean `true` (see
+[Balance & Transactions](balance-and-transactions.md),
+"Fixed-price purchases"). Separate from transfers in every
+respect: capability, grants, limit and authorization
+tables, request ids and audit events.
+
+- The owner's `issue_token` accepts the `balance_purchase`
+  capability (prefix `cpbpu_`), bound to an account and
+  execution, never minted by `/token/refresh`. A read or
+  transfer token is never accepted for a purchase, and a
+  purchase token is never accepted for a read or transfer.
+- The owner's `create_grant` accepts
+  `capability: balance_purchase` with `asset_code`,
+  `service_id` and `max_total_subunits` (all required),
+  plus optional `max_invocations` and `expires_in_days`.
+  `max_spend_usd`, `delegatable` and a scope are refused,
+  and `delegate_grant` refuses purchase grants. A purchase
+  grant of any other form is refused at use
+  (`unsupported_grant`). The limit lives in
+  `purchase_grant_limits`. The legacy `usage_reserve` path
+  refuses the `balance_purchase` capability outright, so it
+  can never consume or count against a purchase grant.
+- **Monetary limit vs invocation limit.** The price of a
+  `reserved`, `claimed` or `completed` (charged) purchase
+  counts against `max_total_subunits`; a `released`,
+  `cancelled` or `denied` one does not. One invocation is
+  consumed per successful reservation and is never
+  returned, also not on release: `max_invocations` bounds
+  authorized attempts, not charges.
+- The Balance uid may introspect `balance_purchase` tokens
+  and call five verbs that exist only with the opt-in:
+  `purchase_reserve`, `purchase_claim` (the single-use
+  ordering point, before any fulfillment begins),
+  `purchase_cancel` (only before the claim),
+  `purchase_complete` (records the capture: charged) and
+  `purchase_release` (a claimed purchase whose fulfillment
+  the service confirmed as not done: the price is released
+  from the grant). A claimed purchase ends `completed` or
+  `released`, never `denied` or `cancelled`; a completed
+  one is never released and a released one never completed.
+  All are idempotent per (account, purchase id) and bound
+  to the purchase intent digest.
+- Events `auth.purchase_reserved`, `auth.purchase_claimed`
+  and `auth.purchase_completed` are written with their
+  change. `auth.purchase_denied`, `auth.purchase_cancelled`
+  and `auth.purchase_released` restrict authority and use
+  the audit-gap fallback. Payloads carry identifiers, the
+  service id and state; never prices, wallets or assets.
+
 ## Example
 
 Suppose Account A has permission to spend up to $100

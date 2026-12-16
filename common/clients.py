@@ -278,6 +278,18 @@ class AuthClient:
             raise ValueError(f"not a transfer verb: {verb!r}")
         return await self._rpc.call(verb, **args)
 
+    PURCHASE_VERBS = frozenset({
+        "purchase_reserve", "purchase_claim", "purchase_cancel",
+        "purchase_complete", "purchase_release",
+    })
+
+    async def purchase_call(self, verb: str, **args: Any) -> dict[str, Any]:
+        """One step of the fixed-price purchase protocol. As for transfers,
+        a failure is RAISED: the outcome is unknown, never a denial."""
+        if verb not in self.PURCHASE_VERBS:
+            raise ValueError(f"not a purchase verb: {verb!r}")
+        return await self._rpc.call(verb, **args)
+
     # -- owner verbs -----------------------------------------------------
     # These exist on the shared client for convenience, but calling them from a
     # service uid fails: authorisation is the auth service's peer-uid check, not

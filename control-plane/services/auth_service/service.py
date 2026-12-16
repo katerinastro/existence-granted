@@ -30,10 +30,12 @@ from fastapi.responses import JSONResponse
 
 from common.clients import LogClient
 from common.config import (
+    BALANCE_PURCHASE_CAPABILITY,
     BALANCE_READ_CAPABILITY,
     BALANCE_TRANSFER_CAPABILITY,
     Config,
     Role,
+    balance_account_purchases_enabled,
     balance_account_reads_enabled,
     balance_account_transfers_enabled,
     get_config,
@@ -174,9 +176,15 @@ class AuthService:
         self.balance_reader_uid: int | None = None
         self.optional_token_capabilities: frozenset[str] = frozenset()
         self.balance_transfers_enabled = False
+        # Fixed-price purchases (opt-in, off by default,
+        # `balance.account_purchases`): same rules again, with their own
+        # capability, grants and purchase_* verbs. See
+        # docs/balance-and-transactions.md, "Fixed-price purchases".
+        self.balance_purchases_enabled = False
         reads = balance_account_reads_enabled(config)
         transfers = balance_account_transfers_enabled(config)
-        if reads or transfers:
+        purchases = balance_account_purchases_enabled(config)
+        if reads or transfers or purchases:
             reader_uid = config.uid(Role.BALANCE)
             shared = sorted(
                 r.value for r in config.roles_of_uid(reader_uid) if r is not Role.BALANCE
@@ -185,7 +193,9 @@ class AuthService:
                 log.error(
                     "Refusing Balance account %s in production: the Balance uid %s "
                     "is shared with %s",
-                    " and ".join(n for n, on in (("reads", reads), ("transfers", transfers)) if on),
+                    " and ".join(n for n, on in (
+                        ("reads", reads), ("transfers", transfers), ("purchases", purchases),
+                    ) if on),
                     reader_uid, ", ".join(shared),
                 )
             else:
@@ -196,6 +206,9 @@ class AuthService:
                 if transfers:
                     enabled.add(BALANCE_TRANSFER_CAPABILITY)
                     self.balance_transfers_enabled = True
+                if purchases:
+                    enabled.add(BALANCE_PURCHASE_CAPABILITY)
+                    self.balance_purchases_enabled = True
                 self.optional_token_capabilities = frozenset(enabled)
 
         overlap = self.freeze_reasons & self.throttle_reasons
@@ -614,6 +627,8 @@ class AuthService:
 
         if capability == BALANCE_TRANSFER_CAPABILITY:
             return await self._create_transfer_grant(account_id, args)
+        if capability == BALANCE_PURCHASE_CAPABILITY:
+            return await self._create_purchase_grant(account_id, args)
 
         delegatable = args.get("delegatable", False)
         if type(delegatable) is not bool:
@@ -747,6 +762,109 @@ class AuthService:
         return await self._transfer_call(lambda: self.store.transfer_complete(
             intent=args["intent"], operation_id=args["operation_id"],
             audit=audit_hook("auth.transfer_completed", actor="AUTH"),
+        ))
+
+    # -- fixed-price purchases: owner grants, Balance uid verbs, opt-in -----
+
+    async def _create_purchase_grant(
+        self, account_id: str, args: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Owner-created `balance_purchase` grant (opt-in only).
+
+        Exact limit: `asset_code`, `service_id` and `max_total_subunits`.
+        Optional `max_invocations` and `expires_in_days`. A USD ceiling,
+        delegation or a scope are refused, not ignored."""
+        if not self.balance_purchases_enabled:
+            raise RpcError("bad_request", f"unknown capability {BALANCE_PURCHASE_CAPABILITY!r}")
+        allowed = {
+            "capability", "account_id", "asset_code", "service_id", "max_total_subunits",
+            "max_invocations", "expires_in_days", "created_by",
+        }
+        neutral = {"max_spend_usd": None, "delegatable": False, "scope": {}}
+        for key in set(args) - allowed:
+            if key not in neutral or args[key] != neutral[key] or (
+                key == "delegatable" and type(args[key]) is not bool
+            ):
+                raise RpcError("bad_request", f"unsupported purchase grant field {key!r}")
+        try:
+            result = self.store.create_purchase_grant(
+                account_id=account_id,
+                asset_code=args.get("asset_code"),
+                service_id=args.get("service_id"),
+                max_total_subunits=args.get("max_total_subunits"),
+                max_invocations=args.get("max_invocations"),
+                expires_in_days=args.get("expires_in_days"),
+                created_by=str(args.get("created_by") or "OWNER"),
+                audit=audit_hook(
+                    "grant.created", actor="OWNER",
+                    payload=lambda r: {**r, "scope": {}},
+                ),
+            )
+        except InvalidAuthorityInput as exc:
+            raise RpcError("bad_request", str(exc)) from None
+        await self.relay.flush()
+        return result
+
+    def _require_purchases(self) -> None:
+        if not self.balance_purchases_enabled:
+            raise RpcError("denied")
+
+    async def _purchase_call(self, call) -> dict[str, Any]:
+        """One store purchase step. Malformed input is `bad_request` and
+        changes nothing; any other failure propagates (outcome unknown)."""
+        self._require_purchases()
+        try:
+            result = call()
+        except (InvalidAuthorityInput, ValueError) as exc:
+            raise RpcError("bad_request", str(exc)) from None
+        await self.relay.flush()
+        return result
+
+    async def purchase_reserve(self, ctx: CallContext, args: dict[str, Any]) -> dict[str, Any]:
+        self._require_purchases()
+        if set(args) != {"intent", "token_id"}:
+            raise RpcError("bad_request", "purchase_reserve takes intent and token_id")
+        return await self._purchase_call(lambda: self.store.purchase_reserve(
+            intent=args["intent"], token_id=args["token_id"],
+            audit=audit_hook("auth.purchase_reserved", actor="AUTH"),
+            denial_audit=audit_hook("auth.purchase_denied", actor="AUTH"),
+        ))
+
+    async def purchase_claim(self, ctx: CallContext, args: dict[str, Any]) -> dict[str, Any]:
+        self._require_purchases()
+        if set(args) != {"intent"}:
+            raise RpcError("bad_request", "purchase_claim takes intent")
+        return await self._purchase_call(lambda: self.store.purchase_claim(
+            intent=args["intent"],
+            audit=audit_hook("auth.purchase_claimed", actor="AUTH"),
+            denial_audit=audit_hook("auth.purchase_denied", actor="AUTH"),
+        ))
+
+    async def purchase_cancel(self, ctx: CallContext, args: dict[str, Any]) -> dict[str, Any]:
+        self._require_purchases()
+        if set(args) != {"intent", "reason"}:
+            raise RpcError("bad_request", "purchase_cancel takes intent and reason")
+        return await self._purchase_call(lambda: self.store.purchase_cancel(
+            intent=args["intent"], reason=args["reason"],
+            audit=audit_hook("auth.purchase_cancelled", actor="AUTH"),
+        ))
+
+    async def purchase_complete(self, ctx: CallContext, args: dict[str, Any]) -> dict[str, Any]:
+        self._require_purchases()
+        if set(args) != {"intent", "operation_id"}:
+            raise RpcError("bad_request", "purchase_complete takes intent and operation_id")
+        return await self._purchase_call(lambda: self.store.purchase_complete(
+            intent=args["intent"], operation_id=args["operation_id"],
+            audit=audit_hook("auth.purchase_completed", actor="AUTH"),
+        ))
+
+    async def purchase_release(self, ctx: CallContext, args: dict[str, Any]) -> dict[str, Any]:
+        self._require_purchases()
+        if set(args) != {"intent", "operation_id", "reason"}:
+            raise RpcError("bad_request", "purchase_release takes intent, operation_id and reason")
+        return await self._purchase_call(lambda: self.store.purchase_release(
+            intent=args["intent"], operation_id=args["operation_id"], reason=args["reason"],
+            audit=audit_hook("auth.purchase_released", actor="AUTH"),
         ))
 
     async def revoke_grant(self, ctx: CallContext, args: dict[str, Any]) -> dict[str, Any]:
@@ -990,6 +1108,17 @@ class AuthService:
                 ("transfer_claim", self.transfer_claim),
                 ("transfer_cancel", self.transfer_cancel),
                 ("transfer_complete", self.transfer_complete),
+            ):
+                handlers[verb] = handler
+                policy.verb_uids[verb] = {self.balance_reader_uid}
+        if self.balance_purchases_enabled and self.balance_reader_uid is not None:
+            # Opt-in only (balance.account_purchases). Balance uid only.
+            for verb, handler in (
+                ("purchase_reserve", self.purchase_reserve),
+                ("purchase_claim", self.purchase_claim),
+                ("purchase_cancel", self.purchase_cancel),
+                ("purchase_complete", self.purchase_complete),
+                ("purchase_release", self.purchase_release),
             ):
                 handlers[verb] = handler
                 policy.verb_uids[verb] = {self.balance_reader_uid}
