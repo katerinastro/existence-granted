@@ -28,7 +28,7 @@ from common.config import BALANCE_TRANSFER_CAPABILITY
 from common.dbutil import connect, transaction, utc_now
 from common.transfer_intent import ASSET_RE, intent_digest, normalize_intent
 from .accounts import SCHEMA_STATEMENTS, validate_credential_binding
-from .transfer_authority import COMMITTED_STATES, TRANSFER_SCHEMA_STATEMENTS
+from .transfer_authority import COMMITTED_STATES, ensure_transfer_schema
 from .authority_inputs import (
     InvalidAuthorityInput,
     check_amount,
@@ -407,9 +407,10 @@ class AuthStore:
             # Internal transfer authorization (opt-in; transfer_authority.py).
             # Additive and idempotent, so the schema version is unchanged:
             # the tables stay empty unless transfers are enabled, and code
-            # without transfer verbs can neither create nor claim a row.
-            for statement in TRANSFER_SCHEMA_STATEMENTS:
-                conn.execute(statement)
+            # without transfer verbs can neither create nor claim a row. A
+            # table from before durable reservation denials is rebuilt in
+            # place, rows unchanged (ensure_transfer_schema).
+            ensure_transfer_schema(conn)
 
         with transaction(self.db) as conn:
             columns = {
@@ -1460,8 +1461,8 @@ class AuthStore:
 
     @staticmethod
     def _transfer_outcome(outcome: str, reason: str | None = None) -> dict[str, Any]:
-        """An answer with no authorization row behind it (a refused
-        reservation is not recorded, like a refused `reserve`)."""
+        """An answer with no authorization row behind it (`conflict`,
+        `unknown`)."""
         return {
             "outcome": outcome, "reservation_id": None, "grant_id": None,
             "reason": reason, "operation_id": None,
@@ -1594,7 +1595,9 @@ class AuthStore:
         return True
 
     def transfer_reserve(
-        self, *, intent: Any, token_id: Any, audit: AuditHook | None = None,
+        self, *, intent: Any, token_id: Any,
+        audit: AuditHook | None = None,
+        denial_audit: AuditHook | None = None,
     ) -> dict[str, Any]:
         """Durably reserve authority for one transfer intent (before any hold).
 
@@ -1604,7 +1607,13 @@ class AuthStore:
         `conflict`. A new reservation needs, in one write transaction: system
         not frozen, the token valid for exactly this account and execution,
         and a supported grant for the asset with room for the exact amount.
-        A refused reservation is not recorded (outcome `denied`).
+
+        A refusal is recorded too, as a `denied` row bound to the intent
+        (no grant, no invocation, nothing counted). It is the final answer
+        for this intent: a concurrent or later reservation of the same
+        intent, even after a freeze lifts or capacity frees, returns the
+        same denial, so Balance may release the request on it without
+        risking a reservation nobody will ever resolve.
         """
         intent = normalize_intent(intent)
         digest = intent_digest(intent)
@@ -1616,15 +1625,37 @@ class AuthStore:
                 if existing["intent_digest"] != digest:
                     return self._transfer_outcome("conflict")
                 return self._transfer_view(existing)
+            grant_id: str | None = None
             if self._frozen_under_lock(conn):
-                return self._transfer_outcome("denied", "frozen")
-            if not self._transfer_token_ok(
+                denial: str | None = "frozen"
+            elif not self._transfer_token_ok(
                 conn, token_id, intent["account_id"], intent["execution_id"],
             ):
-                return self._transfer_outcome("denied", "invalid_credential")
-            grant_id, denial = self._select_transfer_grant(conn, intent)
+                denial = "invalid_credential"
+            else:
+                grant_id, denial = self._select_transfer_grant(conn, intent)
             if denial is not None:
-                return self._transfer_outcome("denied", denial)
+                now = utc_now()
+                conn.execute(
+                    "INSERT INTO transfer_authorizations (reservation_id, account_id, "
+                    "request_id, intent_digest, execution_id, payer_account_id, "
+                    "payee_account_id, asset_code, amount, token_id, grant_id, state, "
+                    "reason, created_at, closed_at) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,NULL,'denied',?,?,?)",
+                    (
+                        f"xres_{secrets.token_hex(24)}", intent["account_id"],
+                        intent["request_id"], digest, intent["execution_id"],
+                        intent["payer_account_id"], intent["payee_account_id"],
+                        intent["asset_code"], intent["amount"], token_id, denial,
+                        now, now,
+                    ),
+                )
+                row = self._transfer_row(conn, intent)
+                self._restrictive_audit(
+                    conn, denial_audit, self._transfer_audit(row),
+                    action="transfer_reserve_denied",
+                )
+                return self._transfer_view(row)
 
             conn.execute(
                 "INSERT INTO transfer_authorizations (reservation_id, account_id, "

@@ -453,7 +453,7 @@ writes its own durable state:
 | Step | Where | Effect |
 |---|---|---|
 | 1 | Balance | Record the intent (`reserving`). |
-| 2 | Auth `transfer_reserve` | Durable authorization reservation against the grant, **before** any hold. Checks: not frozen, token valid for this account and execution, supported grant with room. → `reserved`, or `denied` (not recorded by Auth). |
+| 2 | Auth `transfer_reserve` | Durable authorization reservation against the grant, **before** any hold. Checks: not frozen, token valid for this account and execution, supported grant with room. → `reserved`, or `denied` (durable: Auth's one answer for this intent; consumes no invocation and counts against no grant). |
 | 3 | Balance | Place the hold and record `held`, in one transaction. |
 | 4 | Auth `transfer_claim` | **The authorization ordering point**, after funds are held and before capture. Single-use. Re-checks freeze, the reserving token and its binding, and the grant. → `claimed`, or `denied` (durable). |
 | 5 | Balance | Capture the whole hold and record `completed`, in one transaction: one debit of the payer, one credit of the recipient, exactly the amount. |
@@ -474,7 +474,30 @@ intent immutable, set links (reservation, hold, capture,
 void) once, and refuse deletion. Auth's
 `transfer_authorizations` allows only `reserved` →
 `claimed` | `cancelled` | `denied` and `claimed` →
-`completed`, with the same protections.
+`completed`, with the same protections. Two rows are
+written directly in a final state: a `cancelled` tombstone
+(below) and a `denied` refusal of the initial reservation.
+
+**Initial denials are durable.** When Auth refuses a
+reservation (frozen, invalid credential, no supported grant
+with room), it records the refusal, bound to the intent
+digest, with no grant. Every later or concurrent
+`transfer_reserve` of the same intent returns that same
+denial, even after a freeze is lifted or capacity frees;
+`transfer_claim` and `transfer_cancel` return it too; a
+different intent under the same id is still `conflict`. So
+two drivers of one request (a resubmission and
+`reconcile()`, say) and delayed replies always see one
+answer, and Auth cannot create a reservation for a request
+Balance has already released on a denial: such a
+reservation would never be resolved and would count against
+the grant forever. The paying account uses a new request id
+to try again. As defence in depth, if Auth nevertheless
+answers `reserved` for a record Balance has already
+released without a hold (an Auth from before this change),
+Balance immediately asks Auth to cancel that reservation
+(reason `released_without_hold`); its own record stays as
+it was.
 
 **Unknown outcomes and recovery.**
 
@@ -494,6 +517,22 @@ void) once, and refuse deletion. Auth's
   credential at the claim, so recovery can complete an
   authorized transfer or release a denied one, never
   authorize a new one.
+- `reconcile(limit=...)` is bounded (at most `limit`
+  requests per pass) and fair. Passes rotate through all
+  unresolved requests in a fixed order (`created_at`,
+  account, request id): each pass resumes after the last
+  request the previous pass selected and wraps around to
+  the start. The position is stored in
+  `transfer_reconcile_cursor` (one row: that ordering key,
+  no amount or state), so a restart does not send the next
+  pass back to the oldest requests. Requests that stay
+  unresolved (Auth unreachable for them, or kept for
+  review) therefore cannot keep newer ones from being
+  examined: with N unresolved requests, each is examined in
+  every ceil(N / limit) consecutive passes. The cursor
+  moves before the batch is driven, so a request that
+  makes a pass fail cannot pin later passes on itself. The
+  cursor decides nothing about money.
 - If the hold is refused (funds left after the intent was
   recorded), the authority reservation is cancelled first
   (`cancelling`) and then the record is final
@@ -537,7 +576,9 @@ capture receipt has category `transfer` and the reference
 `transfer_request`). Auth's audit events
 (`auth.transfer_reserved`, `_claimed`, `_denied`,
 `_cancelled`, `_completed`) carry identifiers and state only:
-no amount, wallet or asset.
+no amount, wallet or asset. `auth.transfer_denied` is
+written for a refused claim and for a refused initial
+reservation.
 
 **Enablement.** Off unless configured explicitly, for both
 the Balance process and Auth:
@@ -563,11 +604,22 @@ writable store connection; the read interface keeps its
 read-only one.
 
 **Schema.** Balance schema version 2 adds
-`transfer_requests` (migrated additively from version 1;
-older code refuses to open version 2). Auth adds
-`transfer_grant_limits` and `transfer_authorizations` with
-`CREATE TABLE IF NOT EXISTS`; its schema version (7) is
-unchanged.
+`transfer_requests` (migrated additively from version 1);
+version 3 adds `transfer_reconcile_cursor` (migrated
+additively from version 1 or 2; no existing row changes).
+Older code refuses to open a newer version, so the
+writable store and any read-only reader must run the same
+code. Auth adds `transfer_grant_limits` and
+`transfer_authorizations` with `CREATE TABLE IF NOT
+EXISTS`; its schema version (7) is unchanged. A
+`transfer_authorizations` table created before initial
+denials were recorded (its CHECK required a grant on every
+non-tombstone row) is rebuilt in place when Auth opens the
+database: in one transaction, every row is copied
+unchanged and in order, the row count is checked, and the
+guards (triggers, index) are recreated; any failure rolls
+the whole rebuild back. Reservations, claims and
+completions still require a grant.
 
 **Limits of this step and remaining gates.**
 
@@ -578,6 +630,9 @@ unchanged.
 - A transfer whose reserving token expires or is revoked
   before the claim is denied, even if the caller retries
   with a fresh token.
+- A request id denied at reservation stays denied: retrying
+  after the cause is gone (a freeze lifted, a new grant)
+  needs a new request id.
 - No owner RPC verb reports transfer limits yet
   (`AuthStore.transfer_limits` is in-process only), and
   `grants` shows no subunit figures.

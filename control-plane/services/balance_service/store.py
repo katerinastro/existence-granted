@@ -85,7 +85,7 @@ from typing import Any
 from common.dbutil import connect, transaction, utc_now
 
 from . import outbox
-from .transfer_schema import TRANSFER_SCHEMA_STATEMENTS
+from .transfer_schema import RECONCILE_SCHEMA_STATEMENTS, TRANSFER_SCHEMA_STATEMENTS
 from .amounts import (
     DEFAULT_PRECISION,
     SQLITE_INT_MAX,
@@ -110,7 +110,8 @@ from .errors import (
 )
 
 #: 1: ledger, holds, outbox. 2: adds transfer_requests (transfer_schema.py).
-SCHEMA_VERSION = 2
+#: 3: adds transfer_reconcile_cursor (transfer_schema.py).
+SCHEMA_VERSION = 3
 
 KIND_AGENT = "agent"
 KIND_SYSTEM = "system"
@@ -521,8 +522,13 @@ class BalanceStore:
                     conn.execute(statement)
             # Version 2 (additive): durable internal transfer requests. No
             # existing row changes; version 1 data is kept as it is.
-            for statement in TRANSFER_SCHEMA_STATEMENTS:
-                conn.execute(statement)
+            if version < 2:
+                for statement in TRANSFER_SCHEMA_STATEMENTS:
+                    conn.execute(statement)
+            # Version 3 (additive): the bounded reconciliation cursor.
+            if version < 3:
+                for statement in RECONCILE_SCHEMA_STATEMENTS:
+                    conn.execute(statement)
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
     # -- lookups -------------------------------------------------------------

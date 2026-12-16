@@ -718,6 +718,7 @@ class AuthService:
         )
         return await self._transfer_call(lambda: self.store.transfer_reserve(
             intent=args["intent"], token_id=args["token_id"], audit=hook,
+            denial_audit=audit_hook("auth.transfer_denied", actor="AUTH"),
         ))
 
     async def transfer_claim(self, ctx: CallContext, args: dict[str, Any]) -> dict[str, Any]:

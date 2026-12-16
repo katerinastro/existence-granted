@@ -2,7 +2,8 @@
 
 One row per (account_id, request_id): the immutable intent, the protocol
 state, and links to the existing hold, capture and void operations, which
-remain the only monetary evidence. Added by schema version 2.
+remain the only monetary evidence. Added by schema version 2; version 3
+adds the reconciliation cursor (RECONCILE_SCHEMA_STATEMENTS).
 
 States and the only allowed transitions:
 
@@ -98,5 +99,23 @@ TRANSFER_SCHEMA_STATEMENTS: tuple[str, ...] = (
     """
     CREATE TRIGGER transfer_requests_no_delete BEFORE DELETE ON transfer_requests
     BEGIN SELECT RAISE(ABORT, 'transfer requests cannot be deleted'); END
+    """,
+)
+
+#: Schema version 3: where the last bounded reconciliation pass stopped.
+#: One row at most. It holds only the ordering key of an unresolved request
+#: (created_at, account_id, request_id), no amount or state, and decides
+#: nothing about money: it only makes successive passes rotate through all
+#: unresolved requests instead of re-reading the oldest ones (transfers.py,
+#: `reconcile`).
+RECONCILE_SCHEMA_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE transfer_reconcile_cursor (
+        singleton  INTEGER PRIMARY KEY CHECK (singleton = 1),
+        created_at TEXT NOT NULL,
+        account_id TEXT NOT NULL,
+        request_id TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
     """,
 )

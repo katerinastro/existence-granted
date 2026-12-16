@@ -357,7 +357,10 @@ Off by default. When `service_users.balance` is set and
 - The Balance uid may introspect `balance_transfer` tokens
   and call four verbs that exist only with the opt-in:
   `transfer_reserve` (durable reservation against the
-  grant, before funds are held), `transfer_claim` (the
+  grant, before funds are held; a refusal is recorded too,
+  as a grant-less `denied` row that is the final answer
+  for that intent, so a concurrent or delayed retry can
+  never turn it into a reservation), `transfer_claim` (the
   single-use ordering point: re-checks freeze, the
   reserving token and binding, and the grant; `claimed` or
   durably `denied`), `transfer_cancel` (only before the
@@ -370,7 +373,8 @@ Off by default. When `service_users.balance` is set and
   not touched by the reservation sweep.
 - Events `auth.transfer_reserved`, `auth.transfer_claimed`
   and `auth.transfer_completed` are written with their
-  change (all-or-nothing). `auth.transfer_denied` and
+  change (all-or-nothing). `auth.transfer_denied` (a
+  refused reservation or claim) and
   `auth.transfer_cancelled` restrict authority and use the
   audit-gap fallback. Payloads carry identifiers and state,
   never amounts, wallets or assets.

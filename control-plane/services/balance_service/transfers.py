@@ -25,7 +25,12 @@ Protocol (durable on both sides; no network wait inside a SQLite transaction)
    amount, account, execution): the same id with anything changed is a
    `conflict`.
 2. Auth `transfer_reserve`: a durable authorization reservation against the
-   grant, BEFORE any funds are held. -> `reserved` (or `denied`).
+   grant, BEFORE any funds are held. -> `reserved` (or `denied`). Auth
+   records a refusal durably as well: it is its one answer for this intent,
+   so concurrent drivers and delayed replies all see the same outcome, and
+   no reservation can appear after this record was released on a denial.
+   (Should Auth nevertheless answer `reserved` for a record already
+   released without a hold, the reservation is cancelled at once.)
 3. Place the hold, in one transaction with the state change. -> `held`.
 4. Auth `transfer_claim`: the single-use authorization ordering point, AFTER
    funds are held and BEFORE capture. It re-checks freeze, credential and
@@ -44,6 +49,10 @@ and every Auth step is idempotent. A hold or a reservation is released only
 after Auth has durably answered `denied` or `cancelled` for that intent.
 Once Auth has answered `claimed`, the transfer is completed, never released,
 even if a freeze or revocation follows.
+
+`reconcile` works in bounded batches that rotate through every unresolved
+request (a durable cursor), so requests that stay unresolved cannot keep
+newer ones from ever being examined.
 
 Cancellation
 ------------
@@ -383,7 +392,21 @@ class BalanceTransfers:
             if not isinstance(reservation_id, str) or not reservation_id:
                 log.error("transfer %s: reservation without id; state kept", row["request_id"])
                 return False
-            return self._transition(row, "reserving", "reserved", reservation_id=reservation_id)
+            with transaction(self.store.db) as conn:
+                if self._transition_in(conn, row, "reserving", "reserved",
+                                       reservation_id=reservation_id):
+                    return True
+            # Another driver moved the record on. If it was released before
+            # Balance ever learned of a reservation, this answer may be the
+            # only trace of one: make sure Auth does not keep it.
+            current = self._row(row["account_id"], row["request_id"])
+            if (
+                current["state"] in ("cancelled", "denied")
+                and current["hold_id"] is None
+                and current["reservation_id"] is None
+            ):
+                await self._release_orphan(current)
+            return True
         if outcome == "denied":
             return self._transition(
                 row, "reserving", "denied", reason=result.get("reason") or "denied",
@@ -400,6 +423,29 @@ class BalanceTransfers:
             row["request_id"], outcome,
         )
         return False
+
+    async def _release_orphan(self, row: sqlite3.Row) -> None:
+        """Auth answered `reserved` for a request this store has already
+        released without a hold (a delayed reply racing a final answer).
+
+        Auth records initial denials durably, so it answers every request of
+        one intent the same way and this should not happen; but an Auth that
+        did not (earlier code) could leave a reservation nobody would ever
+        resolve, counting against the grant forever. Ask Auth to cancel it:
+        cancelling an unclaimed reservation only removes authority, is
+        idempotent, and needs no funds here (there is no hold). A claim is
+        impossible without a hold, and the record stays as it is. (After a
+        benign race, where Auth already cancelled it, this is a no-op.)"""
+        log.warning(
+            "transfer %s: Auth reserved a request already %s here; cancelling the reservation",
+            row["request_id"], row["state"],
+        )
+        result = await self._ask("transfer_cancel", row, reason="released_without_hold")
+        if result is None or result["outcome"] not in ("cancelled", "denied"):
+            log.critical(
+                "transfer %s: orphaned reservation not confirmed released; review",
+                row["request_id"],
+            )
 
     def _place_hold(self, row: sqlite3.Row) -> bool:
         caller = TrustedCaller(row["account_id"])
@@ -658,17 +704,21 @@ class BalanceTransfers:
         unresolved request using only durable state. Needs no token: Auth
         re-checks the stored reservation's own credential at the claim, so
         recovery can complete an already authorized transfer, or release one
-        that Auth durably denied or cancelled, but never authorize anew."""
+        that Auth durably denied or cancelled, but never authorize anew.
+
+        Bounded and fair: one pass examines at most `limit` requests, and
+        successive passes rotate through ALL unresolved requests in a fixed
+        order (created_at, account_id, request_id), resuming after where the
+        previous pass stopped and wrapping around. The position is durable
+        (`transfer_reconcile_cursor`), so a restart does not send the next
+        pass back to the oldest requests. With N unresolved requests, each
+        is examined at least once in every ceil(N / limit) consecutive
+        passes (N counted while it waits), however many older ones stay
+        unresolved: those never hold a newer request back."""
         self._require_enabled()
         if type(limit) is not int or not 1 <= limit <= 10_000:
             raise ValueError("limit must be an integer from 1 to 10000")
-        keys = self.store.db.execute(
-            "SELECT account_id, request_id FROM transfer_requests "
-            "WHERE state NOT IN ('completed', 'cancelled', 'denied') "
-            "OR (state = 'completed' AND auth_finalized = 0) "
-            "ORDER BY created_at LIMIT ?",
-            (limit,),
-        ).fetchall()
+        keys = self._next_batch(limit)
         summary = {"examined": 0, "resolved": 0, "unresolved": 0}
         for key in keys:
             summary["examined"] += 1
@@ -683,6 +733,52 @@ class BalanceTransfers:
             )
             summary["resolved" if done else "unresolved"] += 1
         return summary
+
+    def _next_batch(self, limit: int) -> list[sqlite3.Row]:
+        """Select the next `limit` unresolved requests after the stored
+        cursor (wrapping to the start), and store the new cursor, in one
+        transaction. The cursor is advanced before anything is driven, so a
+        request that makes every pass fail cannot pin later passes on itself."""
+        unresolved = (
+            "(state NOT IN ('completed', 'cancelled', 'denied') "
+            "OR (state = 'completed' AND auth_finalized = 0))"
+        )
+        columns = "SELECT created_at, account_id, request_id FROM transfer_requests"
+        order = "ORDER BY created_at, account_id, request_id"
+        with transaction(self.store.db) as conn:
+            cursor = conn.execute(
+                "SELECT created_at, account_id, request_id FROM transfer_reconcile_cursor "
+                "WHERE singleton = 1"
+            ).fetchone()
+            if cursor is None:
+                keys = conn.execute(
+                    f"{columns} WHERE {unresolved} {order} LIMIT ?", (limit,),
+                ).fetchall()
+            else:
+                position = (cursor["created_at"], cursor["account_id"], cursor["request_id"])
+                keys = conn.execute(
+                    f"{columns} WHERE {unresolved} "
+                    f"AND (created_at, account_id, request_id) > (?, ?, ?) {order} LIMIT ?",
+                    (*position, limit),
+                ).fetchall()
+                if len(keys) < limit:
+                    # Wrap around: the start, up to and including the cursor.
+                    keys += conn.execute(
+                        f"{columns} WHERE {unresolved} "
+                        f"AND (created_at, account_id, request_id) <= (?, ?, ?) {order} LIMIT ?",
+                        (*position, limit - len(keys)),
+                    ).fetchall()
+            if keys:
+                last = keys[-1]
+                conn.execute(
+                    "INSERT INTO transfer_reconcile_cursor "
+                    "(singleton, created_at, account_id, request_id, updated_at) "
+                    "VALUES (1, ?, ?, ?, ?) ON CONFLICT(singleton) DO UPDATE SET "
+                    "created_at = excluded.created_at, account_id = excluded.account_id, "
+                    "request_id = excluded.request_id, updated_at = excluded.updated_at",
+                    (last["created_at"], last["account_id"], last["request_id"], utc_now()),
+                )
+        return keys
 
     def verify_transfers(self) -> dict[str, Any]:
         """Each transfer record matches the ledger: a completed transfer has
