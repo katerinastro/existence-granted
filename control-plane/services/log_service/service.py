@@ -63,7 +63,9 @@ role. They are accepted only when that role is configured
 `append` and nothing else, only for BALANCE_EVENT_TYPES, only with a stable
 event id, and only with content the redactor leaves unchanged. Metered
 incident records (`balance.metered_incident_opened` / `_resolved`) must in
-addition have exactly their approved shape (common.metered_incident_events).
+addition have exactly their approved shape (common.metered_incident_events),
+and so must external receipt records (`balance.external_observation_recorded`
+/ `_held`, common.external_receipt_events).
 
 `query` leaves `balance.*` events out for every caller except the dashboard
 (owner) and the log's own uid (operator). In production a caller sees them
@@ -95,6 +97,11 @@ from common.config import (
 )
 from common.dbutil import connect, transaction, utc_now
 from common.hashchain import GENESIS_HASH, canonical_json, entry_hash, verify_chain
+from common.external_receipt_events import (
+    EXTERNAL_EVENT_TYPES,
+    InvalidExternalEvent,
+    check_external_event,
+)
 from common.metered_incident_events import (
     INCIDENT_EVENT_TYPES,
     InvalidIncidentEvent,
@@ -166,6 +173,9 @@ BALANCE_EVENT_TYPES: frozenset[str] = frozenset({
     # Metered settlement incidents (exact shapes: common.metered_incident_events).
     "balance.metered_incident_opened",
     "balance.metered_incident_resolved",
+    # External receipt evidence (exact shapes: common.external_receipt_events).
+    "balance.external_observation_recorded",
+    "balance.external_observation_held",
 })
 
 #: Who may read raw financial records (`balance.*` events) through `query`:
@@ -600,6 +610,13 @@ class LogService:
                 check_incident_event(event_type, payload)
             except InvalidIncidentEvent as exc:
                 raise RpcError("bad_request", f"malformed metered incident event: {exc}") from None
+        if event_type in EXTERNAL_EVENT_TYPES:
+            # External receipt records have one exact shape: digests, codes
+            # and exact integers only, never a raw reference or account.
+            try:
+                check_external_event(event_type, payload)
+            except InvalidExternalEvent as exc:
+                raise RpcError("bad_request", f"malformed external receipt event: {exc}") from None
 
     # -- verbs -----------------------------------------------------------
 

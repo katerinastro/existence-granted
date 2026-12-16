@@ -67,7 +67,8 @@ Events
 ------
 Every committed operation writes one event into the local `audit_outbox` in
 the same transaction. So does every metered incident, when it is opened and
-when it is resolved (metered_events.py). Delivery to the Trusted Log is
+when it is resolved (metered_events.py), and every recorded or held external
+receipt observation (external_schema.py). Delivery to the Trusted Log is
 separate, post-commit and opt-in (delivery.py); a delivery failure never
 changes ledger state.
 """
@@ -85,9 +86,27 @@ from pathlib import Path
 from typing import Any
 
 from common.dbutil import connect, transaction, utc_now
+from common.external_receipt_events import EXTERNAL_EVENT_TYPES
 from common.metered_incident_events import INCIDENT_EVENT_TYPES
 
 from . import outbox
+from .external_schema import (
+    EXTERNAL_FUNDING_PREFIX,
+    EXTERNAL_INCOME_CATEGORY,
+    EXTERNAL_REF_MAPPING,
+    EXTERNAL_REF_RECEIPT,
+    EXTERNAL_SCHEMA_STATEMENTS,
+    RESERVED_REF_KEYS,
+    check_external_credit,
+    funding_ref_for,
+    is_reserved_category,
+    link_credit,
+    read_external_snapshot,
+    record_reservation_floor,
+    refresh_external_guards,
+    require_non_agent,
+    verify_external_records,
+)
 from .metered_events import verify_incident_events
 from .metered_schema import METERED_SCHEMA_STATEMENTS, migrate_incidents_v6
 from .purchase_schema import PURCHASE_SCHEMA_STATEMENTS
@@ -123,7 +142,10 @@ from .errors import (
 #: metered_reconcile_cursor (metered_schema.py).
 #: 6: rebuilds metered_incidents (proposed vs committed charge, content-bound
 #: evidence) and writes their outbox events (metered_schema.py).
-SCHEMA_VERSION = 6
+#: 7: adds external receipt evidence: external_sources,
+#: external_channel_bindings, external_asset_mappings, external_receipts,
+#: external_observations and external_held_observations (external_schema.py).
+SCHEMA_VERSION = 7
 
 KIND_AGENT = "agent"
 KIND_SYSTEM = "system"
@@ -135,7 +157,13 @@ CAP_SETUP = "setup"      # define assets, open accounts
 CAP_ISSUE = "issue"      # issue against an authorized funding operation
 CAP_CORRECT = "correct"  # post referenced compensations
 CAP_SYSTEM = "system"    # act on / read any account (future system services)
-ALL_CAPABILITIES = frozenset({CAP_SETUP, CAP_ISSUE, CAP_CORRECT, CAP_SYSTEM})
+#: Report observations of external incoming funds through a bound channel.
+CAP_EXTERNAL_OBSERVE = "external_observe"
+#: Approve the issuance of a confirmed external receipt (with CAP_ISSUE).
+CAP_EXTERNAL_APPROVE = "external_approve"
+ALL_CAPABILITIES = frozenset({
+    CAP_SETUP, CAP_ISSUE, CAP_CORRECT, CAP_SYSTEM, CAP_EXTERNAL_OBSERVE, CAP_EXTERNAL_APPROVE,
+})
 
 OP_ISSUE = "issue"
 OP_TRANSFER = "transfer"
@@ -371,6 +399,8 @@ def _check_asset_code(value: object) -> str:
 
 
 def _check_category(value: object) -> str:
+    """A lowercase dotted category (form only; for the reserved external
+    vocabulary see _refuse_external_reservation)."""
     if (
         not isinstance(value, str)
         or len(value) > MAX_CATEGORY_LEN
@@ -391,6 +421,24 @@ def _check_refs(refs: object) -> dict[str, str]:
         _check_id(value, f"ref {key}")
         out[key] = value
     return dict(sorted(out.items()))
+
+
+def _refuse_external_reservation(
+    *, category: str | None = None, funding_ref: str | None = None,
+    refs: dict[str, str] | None = None,
+) -> None:
+    """The external-income category, `external:` funding references and the
+    external receipt refs are reserved for evidence-backed credits
+    (external_receipts.py). Every ordinary operation refuses them for a NEW
+    request. Called from each operation's `apply`, i.e. only after the
+    idempotent replay lookup: the identical replay of a request recorded
+    before the reservation (schema version 6) still returns its receipt."""
+    if category is not None and is_reserved_category(category):
+        raise NotAuthorized("the external-income category is reserved for verified receipts")
+    if funding_ref is not None and funding_ref.startswith(EXTERNAL_FUNDING_PREFIX):
+        raise NotAuthorized("external funding references are reserved for verified receipts")
+    if refs and RESERVED_REF_KEYS & set(refs):
+        raise NotAuthorized("external receipt references are reserved for verified receipts")
 
 
 @dataclass(frozen=True)
@@ -523,6 +571,10 @@ class BalanceStore:
             if version > SCHEMA_VERSION:
                 raise SchemaError(f"unsupported balance schema version {version}")
             if version == SCHEMA_VERSION:
+                # A version 7 database from an earlier build may keep older
+                # external guards: install the current ones (no write if
+                # current); refuse one storing a row below rowid 1.
+                refresh_external_guards(conn)
                 return
             if version == 0:
                 existing = conn.execute(
@@ -556,6 +608,13 @@ class BalanceStore:
             # commits with the version, or none of it.
             if version < 6:
                 migrate_incidents_v6(conn)
+            # Version 7 (additive): external receipt evidence. No existing
+            # row changes. All of it commits with the version, or none of it.
+            # Operations up to now predate the reserved external vocabulary.
+            if version < 7:
+                for statement in EXTERNAL_SCHEMA_STATEMENTS:
+                    conn.execute(statement)
+                record_reservation_floor(conn, utc_now())
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
     # -- lookups -------------------------------------------------------------
@@ -768,6 +827,9 @@ class BalanceStore:
     ) -> dict[str, Any]:
         """Write operation, posting, balances, hold change and event, in that
         order, inside the caller's transaction."""
+        if not conn.in_transaction:
+            # On an autocommit connection each write would commit alone.
+            raise LedgerInvariantError("operations must run inside a write transaction")
         check_amount(amount)
         now = utc_now()
         operation_id = _new_id("op")
@@ -789,8 +851,12 @@ class BalanceStore:
             "compensates_operation_id": compensates,
             "refs": refs,
             "created_at": now,
-            **(extra or {}),
         }
+        # `extra` only adds fields: the receipt and event must state exactly
+        # what the operation row stores (refs, funding reference, parties...).
+        if extra and (set(extra) & (set(receipt) | {"event_id"})):
+            raise LedgerInvariantError("extra receipt fields cannot override the operation")
+        receipt.update(extra or {})
         receipt["event_id"] = outbox.event_id_for(operation_id)
 
         conn.execute(
@@ -915,20 +981,104 @@ class BalanceStore:
     ) -> dict[str, Any]:
         """Issue new funds against an explicit, authorized funding operation
         (`funding_ref`, usable once per asset). Debits the issuance contra
-        account, credits the recipient."""
+        account, credits the recipient.
+
+        The external-income category, the `external:` funding references and
+        the external receipt refs are reserved: this interface refuses them
+        (NotAuthorized), so it can never stand in for an evidence-backed
+        external credit (external_receipts.py)."""
+        return self._run(caller, *self._issue_plan(
+            caller, request_id, asset_code=asset_code, amount=amount,
+            to_account_id=to_account_id, funding_ref=funding_ref, category=category, refs=refs,
+        ))
+
+    def _issue_plan(
+        self,
+        caller: TrustedCaller,
+        request_id: str,
+        *,
+        asset_code: str,
+        amount: int,
+        to_account_id: str,
+        funding_ref: str,
+        category: str = "funding",
+        refs: dict[str, str] | None = None,
+        external: bool = False,
+    ) -> tuple[str, str, dict[str, Any], Callable[[sqlite3.Connection, str, str], dict[str, Any]]]:
+        """Validated (op_type, request_id, body, apply) of an issuance, for
+        _run or _run_in.
+
+        `external=True` is only for the approval of a verified external
+        receipt (external_receipts.approve_external_issuance), inside its
+        transaction. It must carry exactly the reserved category, the
+        receipt's `external:` funding reference and exactly the receipt and
+        mapping refs. Its apply is the credit gate, whoever calls it: in the
+        same transaction it re-checks that the receipt is confirmed, not
+        under review and supported by its own evidence history, that asset,
+        recipient and amount are exactly the receipt's active mapping and
+        exact conversion, and that no issuance in ANY asset used the funding
+        reference; and it links the receipt to the operation in that same
+        transaction. It also enforces the approval's own authorization: the
+        `external_approve` capability (with `issue`) and a principal and
+        actor that own no agent wallet. (BalanceStore.verify() still flags
+        any reserved issuance without a credited receipt.)"""
+        # Exactly a bool, decided now: a mutable or truthy-later object must
+        # not select the external path after the gates below were decided.
+        if external is not True and external is not False:
+            raise InvalidRequest("external must be a bool")
+        is_external = external is True
         _require(caller, CAP_ISSUE)
+        if is_external:
+            _require(caller, CAP_EXTERNAL_APPROVE)
         asset_code = _check_asset_code(asset_code)
         amount = check_amount(amount)
         to_account_id = _check_id(to_account_id, "to_account_id")
         funding_ref = _check_id(funding_ref, "funding_ref")
         category = _check_category(category)
         refs = _check_refs(refs)
+        receipt_id = refs.get(EXTERNAL_REF_RECEIPT)
+        mapping_id = refs.get(EXTERNAL_REF_MAPPING)
+        if is_external and (
+            category != EXTERNAL_INCOME_CATEGORY
+            or set(refs) != RESERVED_REF_KEYS
+            or funding_ref != funding_ref_for(receipt_id)
+        ):
+            raise LedgerInvariantError("an external credit must reference its own receipt")
         body = {
             "asset_code": asset_code, "amount": amount, "to": to_account_id,
-            "funding_ref": funding_ref, "category": category, "refs": refs,
+            "funding_ref": funding_ref, "category": category, "refs": dict(refs),
         }
+        # What the gates below were decided on. The returned body is the
+        # caller's (its digest is the request's identity); if it no longer
+        # says exactly this when the plan is applied, nothing is written, so
+        # the ledger row, its event and the receipt link cannot disagree with
+        # what was checked.
+        planned = {**body, "refs": dict(refs)}
+
+        def link(conn: sqlite3.Connection, operation_id: str, now: str) -> None:
+            link_credit(conn, receipt_id, mapping_id=mapping_id, asset_code=asset_code,
+                        recipient_account_id=to_account_id, amount=amount,
+                        operation_id=operation_id, approved_by=caller.acting, now=now)
 
         def apply(conn: sqlite3.Connection, request_id: str, digest: str) -> dict[str, Any]:
+            # Nothing may be written outside a transaction: on an autocommit
+            # connection each write would commit on its own, so a later
+            # refusal (e.g. the outbox's) would leave a partial issuance.
+            if not conn.in_transaction:
+                raise LedgerInvariantError("an issuance must run inside a write transaction")
+            if body != planned or _digest(OP_ISSUE, {**planned, "actor": caller.acting}) != digest:
+                raise LedgerInvariantError("the issuance plan changed after it was checked")
+            # The plan's own authorization, enforced where it writes.
+            _require(caller, CAP_ISSUE)
+            if is_external:
+                _require(caller, CAP_EXTERNAL_APPROVE)
+                require_non_agent(conn, caller.principal, caller.acting)
+                check_external_credit(conn, receipt_id=receipt_id, mapping_id=mapping_id,
+                                      asset_code=asset_code, to_account_id=to_account_id,
+                                      amount=amount)
+            else:
+                _refuse_external_reservation(category=category, funding_ref=funding_ref,
+                                             refs=refs)
             asset = self._asset(conn, asset_code)
             dest = self._account(conn, to_account_id)
             if dest["asset_code"] != asset_code:
@@ -948,12 +1098,13 @@ class BalanceStore:
             return self._commit_operation(
                 conn, caller=caller, request_id=request_id, digest=digest,
                 op_type=OP_ISSUE, category=category, asset_code=asset_code, amount=amount,
-                payer=issuance["account_id"], payee=to_account_id, refs=refs,
+                payer=issuance["account_id"], payee=to_account_id, refs=dict(planned["refs"]),
                 funding_ref=funding_ref,
                 lines=[(issuance["account_id"], "debit", amount), (to_account_id, "credit", amount)],
+                after=link if is_external else None,
             )
 
-        return self._run(caller, OP_ISSUE, request_id, body, apply)
+        return OP_ISSUE, request_id, body, apply
 
     def transfer(
         self,
@@ -980,6 +1131,7 @@ class BalanceStore:
         }
 
         def apply(conn: sqlite3.Connection, request_id: str, digest: str) -> dict[str, Any]:
+            _refuse_external_reservation(category=category, refs=refs)
             payer, payee = self._counterparties(conn, from_account_id, to_account_id)
             self._authorize_debit(caller, payer)
             if amount > self._available(payer):
@@ -1037,6 +1189,7 @@ class BalanceStore:
         }
 
         def apply(conn: sqlite3.Connection, request_id: str, digest: str) -> dict[str, Any]:
+            _refuse_external_reservation(category=category, refs=refs)
             payer, _payee = self._counterparties(conn, from_account_id, payee_account_id)
             self._authorize_debit(caller, payer)
             if amount > self._available(payer):
@@ -1114,6 +1267,9 @@ class BalanceStore:
         body = {"hold_id": hold_id, "amount": amount, "category": category, "refs": refs}
 
         def apply(conn: sqlite3.Connection, request_id: str, digest: str) -> dict[str, Any]:
+            # An explicit category is checked; one inherited from the hold
+            # is that hold's own (possibly pre-reservation) category.
+            _refuse_external_reservation(category=category, refs=refs)
             hold = self._open_hold_for(conn, caller, hold_id)
             if amount > hold["amount"]:
                 raise AmountError("capture exceeds the hold amount")
@@ -1176,6 +1332,7 @@ class BalanceStore:
         body = {"hold_id": hold_id, "category": category, "refs": refs}
 
         def apply(conn: sqlite3.Connection, request_id: str, digest: str) -> dict[str, Any]:
+            _refuse_external_reservation(category=category, refs=refs)
             hold = self._open_hold_for(conn, caller, hold_id)
             effective_category = category or self._operation_category(conn, hold["operation_id"])
 
@@ -1223,6 +1380,7 @@ class BalanceStore:
         body = {"operation_id": operation_id, "amount": amount, "category": category, "refs": refs}
 
         def apply(conn: sqlite3.Connection, request_id: str, digest: str) -> dict[str, Any]:
+            _refuse_external_reservation(category=category, refs=refs)
             original = conn.execute(
                 "SELECT * FROM operations WHERE operation_id = ?", (operation_id,)
             ).fetchone()
@@ -1451,6 +1609,7 @@ class BalanceStore:
                 r["incident_id"]: dict(r)
                 for r in conn.execute("SELECT * FROM metered_incidents")
             }
+            external = read_external_snapshot(conn)
 
         def is_int(v: Any) -> bool:
             return type(v) is int
@@ -1513,7 +1672,13 @@ class BalanceStore:
                     ("debit", op["payer_account_id"], op["amount"]),
                 ])
                 got = sorted((l["side"], l["account_id"], l["amount"]) for l in plines)
-                if op["posting_id"] not in postings or got != expected:
+                # The posting must be this operation's own: operations.posting_id
+                # is not unique, so two operations could otherwise claim one.
+                if (
+                    op["posting_id"] not in postings
+                    or postings[op["posting_id"]]["operation_id"] != op_id
+                    or got != expected
+                ):
                     problems.append(f"operation {op_id}: posting does not match")
             elif op["posting_id"] is not None:
                 problems.append(f"operation {op_id}: unexpected posting")
@@ -1552,7 +1717,15 @@ class BalanceStore:
         problems.extend(self._verify_setup_events(assets, accounts, events))
         # Metered incidents: exactly their opened/resolved events, exact content.
         problems.extend(verify_incident_events(incidents, events))
-        known_events = operation_events | SETUP_EVENT_TYPES | INCIDENT_EVENT_TYPES
+        # External receipts: identity, evidence history, credit linkage and
+        # their events, recomputed from the stored evidence.
+        problems.extend(verify_external_records(
+            assets=assets, accounts=accounts, operations=ops, postings=postings,
+            lines_by_posting=by_posting, events=events, **external,
+        ))
+        known_events = (
+            operation_events | SETUP_EVENT_TYPES | INCIDENT_EVENT_TYPES | EXTERNAL_EVENT_TYPES
+        )
         for event_id, event in events.items():
             if event["event_type"] not in known_events:
                 problems.append(f"event {event_id}: unknown event type")
@@ -1631,4 +1804,5 @@ class BalanceStore:
             "postings": len(postings),
             "holds": len(holds),
             "events": len(events),
+            "external_receipts": len(external["receipts"]),
         }

@@ -1168,7 +1168,7 @@ def test_version_3_balance_database_gains_purchases(tmp_path):
 
     reopened = BalanceStore(path)
     try:
-        assert reopened.db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 6
+        assert reopened.db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 7
         for table in ("purchase_offers", "purchase_requests", "purchase_reconcile_cursor"):
             assert reopened.db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
         assert [tuple(r) for r in reopened.db.execute(
