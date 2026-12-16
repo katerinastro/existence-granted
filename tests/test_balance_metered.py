@@ -1008,7 +1008,8 @@ async def test_overrun_charges_the_maximum_and_records_the_rest_as_an_incident(w
     types = {r[0] for r in store.db.execute("SELECT event_type FROM audit_outbox")}
     assert types <= BALANCE_EVENT_TYPES
     assert INCIDENT_OPENED in types
-    assert BALANCE_EVENT_TYPES >= INCIDENT_EVENT_TYPES and len(BALANCE_EVENT_TYPES) == 10
+    # 10 types up to metered settlement, plus the 2 external receipt types.
+    assert BALANCE_EVENT_TYPES >= INCIDENT_EVENT_TYPES and len(BALANCE_EVENT_TYPES) == 12
 
 
 async def test_open_incident_blocks_new_risky_dispatch_until_resolved(world):
@@ -2051,7 +2052,7 @@ async def test_version_5_incidents_are_migrated_with_their_events(world):
     downgrade_incidents_to_v5(world.store)
     close_world(world)
     open_world(world)
-    assert world.store.db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 6
+    assert world.store.db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 7
     # Every row, id, digest and committed charge, and the very same events.
     assert incident_snapshot(world.store) == before
     assert_consistent(world)
@@ -2112,7 +2113,7 @@ def test_version_4_balance_database_gains_metered_settlement(tmp_path):
 
     reopened = BalanceStore(path)
     try:
-        assert reopened.db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 6
+        assert reopened.db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 7
         for table in METERED_TABLES:
             assert reopened.db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
         assert [tuple(r) for r in reopened.db.execute(

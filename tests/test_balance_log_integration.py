@@ -32,6 +32,7 @@ import yaml
 from common import config as config_module
 from common.config import ConfigError, Mode, Role, balance_log_delivery_enabled, load_config
 from common.dbutil import transaction
+from common.external_receipt_events import EXTERNAL_EVENT_TYPES
 from common.metered_incident_events import INCIDENT_EVENT_TYPES
 from common.sockrpc import CallContext, RpcClient, RpcError
 from services.auth_service.outbox import OutboxRelay as AuthOutboxRelay
@@ -279,8 +280,11 @@ async def test_every_event_type_is_delivered_exactly_and_attributed(separated, s
     events = balance_rows_in_log(log)
     assert [e["event_type"] for e in events] == ALL_TYPES_IN_ORDER
     # Every ledger and setup type; the metered incident types are delivered
-    # in tests/test_balance_metered.py.
-    assert set(ALL_TYPES_IN_ORDER) == DELIVERABLE_EVENT_TYPES - INCIDENT_EVENT_TYPES
+    # in tests/test_balance_metered.py, the external receipt types in
+    # tests/test_balance_external_receipts.py.
+    assert set(ALL_TYPES_IN_ORDER) == (
+        DELIVERABLE_EVENT_TYPES - INCIDENT_EVENT_TYPES - EXTERNAL_EVENT_TYPES
+    )
     # Stream order is log order, one entry per outbox row.
     assert [e["payload"]["_event"]["id"] for e in events] == [r["event_id"] for r in rows]
 

@@ -66,7 +66,7 @@ identity and no live data.
 | Operation | Effect |
 |---|---|
 | `define_asset`, `open_account` | Explicit setup (`setup` capability). Repeating them with the same values is safe. Different values are refused. |
-| `issue` | Needs the `issue` capability and a `funding_ref` for an authorized owner or system funding operation. Each `funding_ref` can be used once per asset. |
+| `issue` | Needs the `issue` capability and a `funding_ref` for an authorized owner or system funding operation. Each `funding_ref` can be used once per asset (an `external:` one once in any asset). The `external_income` category, `external:` funding references and the `external_receipt` / `external_mapping` refs are reserved for verified external receipts and refused here for any new request (and the category and refs by every other operation too); the identical replay of a request recorded before schema version 7 still returns its receipt. See "External receipt evidence". |
 | `transfer` | Needs `amount <= available`. |
 | `hold` | Reserves available funds for one fixed payee. No money moves. The hold exists once: a hold row plus the `held` counter. |
 | `capture` | One capture per hold, `0 < amount <= hold`. Posts the captured amount to the payee and releases the rest. Final. |
@@ -131,6 +131,20 @@ Python integers, and checks:
   is resolved, with the expected id, type, actor, timestamp
   and payload; incident events without an incident are
   reported.
+- each external receipt's identity is its canonical digest,
+  checked in full against every observation's native
+  reference (not only the truncated receipt id); each
+  observation has the id its evidence digest gives and
+  belongs to its channel binding and receipt; replaying a
+  receipt's observations in order gives exactly its stored
+  outcomes, status and review flag; a credited receipt has
+  exactly one matching `external_income` issuance whose
+  amount is its confirmed net amount converted exactly under
+  its mapping; no operation written after the version 7
+  migration uses the external-income reservation without a
+  credited receipt (operations legal under version 6 are not
+  flagged); each observation (recorded or held) has exactly
+  its event, and no external event is orphaned.
 
 The payload's `initiator` is not stored in the setup rows,
 so only its presence and form are checked, not its value.
@@ -1275,6 +1289,238 @@ purchases; its schema version (7) is unchanged.
   enforcement, provisioning, owner approval, real pricing
   policy and database integrity checks.
 
+### External receipt evidence (opt-in, internal, synthetic)
+
+The smallest provider-neutral workflow for crediting funds
+received outside the ledger, on trusted evidence and an
+explicit owner approval
+(`control-plane/services/balance_service/external_receipts.py`,
+schema and rules in `external_schema.py`). In-process
+functions only: no RPC verb, no agent-facing interface, no
+provider SDK or integration, no network, no real funds or
+credentials. Nothing in this repository calls it. Not a
+second ledger: the only money movement is the existing
+`issue` operation, through its existing transaction plan.
+
+**Three separate steps.**
+
+| Step | Function | Capability | Effect |
+|---|---|---|---|
+| Register / observe | `record_external_observation` | `external_observe` | Records one trusted channel's observation (native transaction reference, reported `pending` / `confirmed` / `failed`, exact gross, fee and net in external minor units). Never issues anything. |
+| Verify settlement | (a `confirmed` observation) | `external_observe` | `pending` → `confirmed`. Still nothing issued. |
+| Approve issuance | `approve_external_issuance` | `external_approve` **and** `issue` | The approver states mapping, asset, recipient and amount; they must equal what the confirmed receipt and its active mapping give. Then one issuance and the receipt's `credited` link commit in one transaction. |
+
+No caller that owns an agent wallet (as principal or actor)
+may configure, observe, approve or read; agents' assertions
+are never evidence.
+
+**Owner configuration** (`setup` capability, by a principal
+and actor that own no agent wallet; immutable,
+idempotent for identical values, no events, like offers and
+quotes):
+
+- `register_external_source(source_id, namespace)`: the
+  account funds arrive in, under an opaque id (never a raw
+  account number), and the namespace in which its
+  provider's native transaction references are unique.
+- `bind_external_channel(binding_id, channel_id, observer,
+  account_ref, source_id)`: one channel's own reference to
+  that account (stored only as a digest) and the one trusted
+  principal allowed to report through it. A manual channel
+  and an adapter channel each get their own binding to the
+  same source. Retirable once.
+- `define_external_mapping(mapping_id, source_id, currency,
+  currency_exponent, asset_code, recipient_account_id,
+  units_num, units_den)`: how that source's receipts in one
+  currency are credited: which asset, the exact fraction of
+  whole internal units per external major unit, and the ONE
+  recipient (an agent or system wallet of that asset). At
+  most one active mapping per (source, currency).
+  Retirable once.
+
+**Canonical identity.** A receipt is identified by (source
+namespace, provider's native transaction reference) only:
+
+    native_ref_fingerprint = sha256("eg-external-native-ref|v1|" + native_ref)
+    native_ref_digest      = sha256("eg-external-transaction|v1|" + namespace
+                                    + "|" + native_ref_fingerprint)
+    receipt_id             = "xr_" + native_ref_digest[:32]
+
+It does not depend on the channel, adapter, observer,
+credited account, amount or internal asset. A manual entry
+and an adapter observation of the same movement are the same
+receipt when both channels' bindings point to sources of the
+same namespace and both report the native reference
+verbatim (adapters must not rewrite it). Different native
+references are different receipts: nothing is deduplicated
+across unrelated identifiers. An observation through an
+unbound (or retired) account reference is **held for
+review** (`external_held_observations`, outcome
+`held_unlinked`): it creates no receipt and can never be
+credited; once the owner binds the account, the same
+evidence can be submitted again and is then linked.
+
+One exception: a channel's later report of the same native
+reference on the same account stays linked to the receipt
+its first report was linked to, even after the account is
+re-bound to a source of another namespace. Its source then
+differs from the receipt's, so it is a `conflict` (the
+receipt is held for review, or flagged if credited), never a
+second creditable receipt for one movement.
+
+**Receipts and observations.** `external_receipts` holds the
+immutable identity and material facts (source, currency,
+gross, fee, net) set by the first observation, plus a
+constrained status; `external_observations` is append-only
+(id = digest of the evidence: channel, observer, account and
+transaction digests, reported status, amounts, and the
+binding and source it was accepted through).
+
+| Receipt status | Reported `pending` | `confirmed` | `failed` |
+|---|---|---|---|
+| `pending` | corroborated | → `confirmed` | → `failed` |
+| `confirmed` | stale | corroborated | conflict → `unresolved` |
+| `failed` | stale | conflict → `unresolved` | corroborated |
+| `unresolved` | under review | under review | under review |
+| `credited` | stale | corroborated | conflict, flagged (no debit) |
+
+Changed material facts (amount, fee, currency, or another
+account of the same provider) are a `conflict`: never
+overwritten, the receipt becomes `unresolved` (or, if
+already credited, is flagged `review_required`). Only
+`confirmed` receipts not under review can be approved;
+`pending`, `failed`, `unresolved`, flagged or zero-net
+receipts are refused (`receipt_not_creditable`). Identical
+evidence through the same, still active binding returns the
+original observation (`replayed`); the binding is checked
+first, so evidence through a retired binding is held and an
+observer that is no longer the bound one is refused, never
+answered from the receipt. An observation call returns the
+owner's receipt details only to a caller with owner read
+authority; an observer gets the receipt id, status and
+review flag. The same approval (by any approver) returns the original
+ledger receipt; different terms for a credited receipt are
+refused (`idempotency_conflict`). Triggers refuse changes to
+identity and facts, invalid transitions, clearing the review
+flag, deletion, and linking a credit to anything but the
+receipt's own matching issuance from a confirmed receipt.
+All of this survives restarts and lost replies.
+
+**Amounts and conversion.** External amounts are exact
+integers of minor units with `gross > 0`, `0 <= fee <=
+gross`, `net = gross - fee`; anything else (floats, bools,
+text, overflow, inconsistent arithmetic) is refused and not
+recorded. The credit is the confirmed **net** amount:
+
+    subunits = net * units_num * 10**precision
+               / (units_den * 10**currency_exponent)
+
+A remainder refuses (`unsupported_mapping`); a zero or
+out-of-range result refuses (`invalid_amount`); the asset's
+`max_supply` applies. "1 internal unit = 1 USD" is just the
+configuration `units_num = units_den = 1` (tests use it with
+a synthetic USD-cents source); it is not a policy of this
+code. Gross and fee are recorded for review only: how fees
+are allocated, and any non-USD conversion policy, are not
+decided here.
+
+**Ledger.** The credit is an ordinary `issue` (issuance
+contra account → recipient) with category
+`external_income`, funding reference `external:<receipt_id>`
+and refs `external_receipt` / `external_mapping`, posted
+through the existing issuance plan inside the approval's
+transaction. The plan's external mode is itself the credit
+gate, whoever calls it: it needs `external_approve` and
+`issue` from a principal and actor that own no agent wallet,
+and in the same transaction it re-checks
+that the receipt is confirmed, not under review and that
+this status is what the receipt's own observation history
+gives (the stored status alone is not trusted); that asset,
+recipient and amount are exactly the active mapping's and
+its exact conversion; and that no issuance in any asset used
+the funding reference. It then marks the receipt `credited`
+and links it in that same transaction. A database trigger
+also refuses any new `external_income` / `external:`
+issuance without its own confirmed receipt, or a second one
+in any asset, and the credit link only accepts an issuance
+debiting the asset's issuance contra account. An existing
+issuance (an idempotent replay of the approver's request) is
+adopted only if it is the only issuance, in any asset, under
+the receipt's funding reference; verification flags a credit
+whose funding reference another issuance also used, even one
+from before version 7. The ordinary `issue` refuses all three
+reserved markers for new requests.
+
+**Events** (exact shapes in
+`common/external_receipt_events.py`, checked before
+enqueueing, by the delivery and by the Trusted Log):
+
+| Event | Payload |
+|---|---|
+| `balance.external_observation_recorded` | `observation_id`, `receipt_id`, `source_id`, `channel_id`, `reported_status`, `outcome`, `status_before`, `status_after`, `currency`, `gross_minor`, `fee_minor`, `net_minor`, `evidence_digest` |
+| `balance.external_observation_held` | `review_id`, `channel_id`, `reason`, `reported_status`, `currency`, `gross_minor`, `fee_minor`, `net_minor`, `evidence_digest` |
+
+No native transaction reference, account reference or free
+text: only ids, codes, a digest and exact integers. The
+`observation_id` / `review_id` must be derived from the
+`evidence_digest`, and (`reported_status`, `outcome`,
+`status_before` → `status_after`) must be a transition the
+receipt state machine can produce (one shared table). The
+credit itself is the ordinary `balance.issued` event of its
+operation. Like every `balance.*` record they can be
+written only by the Balance producer and read only by the
+financial readers.
+
+**Reads.** `get_external_receipt` and
+`list_external_review` (owner: `setup` or
+`external_approve`, held by a principal and actor that own
+no agent wallet) return ids, statuses and amounts, never
+raw references or digests of them. The recipient agent sees
+only its ordinary credit (receipt id and mapping id in its
+refs).
+
+**Schema.** Balance schema version 7 adds
+`external_sources`, `external_channel_bindings`,
+`external_asset_mappings`, `external_receipts`,
+`external_observations` and `external_held_observations`,
+additively, in one transaction with the version change. It
+also records in `external_reservation_floor` the last
+operation that existed before the external-income names
+became reserved: those operations (legal under version 6)
+stay valid and replayable, and the capture or void of such
+a hold keeps its category. Older code refuses version 7.
+
+**Limits.**
+
+- The `TrustedCaller` contexts and capabilities are trusted
+  scoping rules, **not** external service authentication.
+  Verified owner identity and authenticated adapters must
+  come from a future service boundary before any of this is
+  reachable from outside the process.
+- Synthetic only: no provider, bank, SDK, webhook, real
+  money or credentials. Channels and observers are
+  configuration; nothing authenticates an adapter.
+- Raw account and transaction references are stored only as
+  unsalted SHA-256 digests in private Balance tables. That
+  is not encryption: someone holding the database (or an
+  `evidence_digest` plus the other inputs) can confirm a
+  guessed low-entropy reference.
+- No owner resolution of `unresolved` receipts or flagged
+  credits, no refunds, chargebacks or debits, no automatic
+  shortfall handling: they need separate approval. A
+  reported negative, failed or ambiguous outcome is never
+  treated as settled revenue.
+- Material facts are fixed by the first observation: a fee
+  that legitimately changes between `pending` and
+  `confirmed` makes the receipt `unresolved`.
+- One active mapping per (source, currency), with one fixed
+  recipient; per-agent routing needs separate sources.
+- Configuration (sources, bindings, mappings) writes no
+  Trusted Log event.
+- Deployment gates are unchanged: independent emergency
+  enforcement and the final integrity acceptance gate remain
+  mandatory before any activation; this does not close them.
+
 ### Future production provisioning (not done)
 
 Nothing below has been created or deployed. Before this
@@ -1315,8 +1561,10 @@ durable confirmation of fulfillment (see "Fixed-price
 purchases"). For metered activity, a capture additionally
 requires the registered metering service's correlated,
 verified cost evidence, and never exceeds the authorized
-hold (see "Metered activity settlement"). For every other
-method, verified identity and
+hold (see "Metered activity settlement"). External receipt
+evidence and its approval use trusted contexts only, with no
+service boundary at all (see "External receipt evidence").
+For every other method, verified identity and
 authorization must still come from a future service
 boundary.
 
@@ -1337,7 +1585,9 @@ boundary.
 - separately authorized Provenance projections of
   monetary records (Provenance must not get raw log
   access)
-- external revenue, provider overruns, real settlement
+- real external revenue, provider overruns, real settlement
+  (only the synthetic, in-process external receipt evidence
+  workflow above exists)
 - real paid-service endpoints, real fulfilment or metering
   (only the synthetic services exist), Provenance queries,
   real billing, provider price tables (the opt-in metered

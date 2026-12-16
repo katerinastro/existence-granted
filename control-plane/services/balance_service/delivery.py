@@ -60,6 +60,11 @@ from common.config import (
     Role,
     balance_log_delivery_enabled,
 )
+from common.external_receipt_events import (
+    EXTERNAL_EVENT_TYPES,
+    InvalidExternalEvent,
+    check_external_event,
+)
 from common.metered_incident_events import (
     INCIDENT_EVENT_TYPES,
     InvalidIncidentEvent,
@@ -79,6 +84,7 @@ BALANCE_PRODUCER_LABEL = "balance_service"
 #: Every event type the store writes; the only ones this delivery will send.
 DELIVERABLE_EVENT_TYPES: frozenset[str] = (
     frozenset(EVENT_TYPES.values()) | SETUP_EVENT_TYPES | INCIDENT_EVENT_TYPES
+    | EXTERNAL_EVENT_TYPES
 )
 
 #: Local rejection codes (row kept, status `rejected`, never sent).
@@ -230,6 +236,13 @@ def prepare_check(row: sqlite3.Row) -> str | None:
             try:
                 check_incident_event(row["event_type"], payload)
             except InvalidIncidentEvent:
+                return REJECT_MALFORMED
+        if row["event_type"] in EXTERNAL_EVENT_TYPES:
+            # External receipt evidence: digests, codes and exact integers
+            # only, never a raw reference (common.external_receipt_events).
+            try:
+                check_external_event(row["event_type"], payload)
+            except InvalidExternalEvent:
                 return REJECT_MALFORMED
     except (TypeError, ValueError, RecursionError):
         return REJECT_UNREADABLE

@@ -82,6 +82,27 @@ class CompensationRefused(BalanceError):
     code = "compensation_refused"
 
 
+class UnsupportedMapping(InvalidRequest):
+    """No configured exact external -> internal mapping covers this receipt,
+    or the configured conversion would need rounding."""
+
+    code = "unsupported_mapping"
+
+
+class ReceiptNotCreditable(BalanceError):
+    """An external receipt is not confirmed, is failed, unresolved or under
+    review, or has nothing to credit. Nothing is issued."""
+
+    code = "receipt_not_creditable"
+
+
+class ApprovalMismatch(BalanceError):
+    """The approver's stated credit (mapping, asset, recipient, amount) is not
+    exactly what the verified receipt and its configured mapping give."""
+
+    code = "approval_mismatch"
+
+
 class LedgerInvariantError(BalanceError):
     """Internal backstop: a write would break a ledger invariant even though
     the operation's own checks passed. Indicates a bug; the transaction is

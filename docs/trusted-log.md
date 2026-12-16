@@ -99,7 +99,9 @@ The Balance producer has the least rights of any writer:
   `balance.hold_placed`, `balance.hold_captured`,
   `balance.hold_voided`, `balance.compensated`,
   `balance.metered_incident_opened`,
-  `balance.metered_incident_resolved`. Any other
+  `balance.metered_incident_resolved`,
+  `balance.external_observation_recorded`,
+  `balance.external_observation_held`. Any other
   type, including unreserved ones, is refused, and no
   other type exists in the `balance.` namespace;
 - the two metered incident types only with exactly their
@@ -107,6 +109,12 @@ The Balance producer has the least rights of any writer:
   identifiers, a short resolution code, an evidence digest
   and exact integers, never raw evidence or free text;
   anything else is refused (`bad_request`), not rewritten;
+- the two external receipt types likewise only with exactly
+  their approved payload
+  (`common/external_receipt_events.py`): ids, status and
+  outcome codes, a currency code, an evidence digest and
+  exact integer minor units, never a native transaction
+  reference, account reference or free text;
 - only with a stable event id;
 - only if the redactor would leave the actor and payload
   unchanged. Monetary records are refused rather than
