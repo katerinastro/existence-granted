@@ -1,16 +1,15 @@
 """Account & Authority: durable authorization of metered activity (opt-in).
 
-Auth decides identity, permission and limits; Balance alone controls funds.
+Auth decides identity, permission and invocation limits; Balance alone controls funds.
 This module holds Auth's half of the metered activity protocol (see
 docs/balance-and-transactions.md, "Metered activity settlement"). It is
-separate from transfers and purchases in every respect: its own capability
-(`balance_metered`), grants, limit table, authorization table, request-id
+separate from transfers and purchases in its authorization state: its own capability
+(`balance_metered`), grants, authorization table, request-id
 namespace and audit event types. A transfer or purchase grant never
 authorizes metered work, and a metered grant authorizes nothing else.
 
-* `metered_grant_limits`: the exact lifetime monetary limit of a
-  `balance_metered` grant, in integer subunits of ONE asset, for ONE
-  service. Legacy USD ceilings are never read as monetary limits.
+* `wallet_permissions` binds a grant to its account, capability, asset
+  and applicable service. Balance alone controls the funds.
 * `metered_authorizations`: one row per (account_id, request_id), bound to
   the metered intent digest (common/metered_intent.py). States:
 
@@ -30,13 +29,8 @@ running, and its verified cost must be reconciled without a fresh token.
 It ends `settled` with the exact amount Balance charged (zero when nothing
 was dispatched or the verified cost was zero).
 
-Monetary limit: `reserved` and `claimed` count their full authorized
-maximum; `settled` counts only the amount actually charged (the unused
-remainder is released); `cancelled` and `denied` count nothing. A verified
-cost above the maximum is never charged here: only the maximum is, and the
-unfunded difference is a system-side incident in Balance, not authority.
-Invocation limit: one invocation is consumed per reservation and never
-returned, so it bounds authorized attempts, not charges.
+A reservation consumes one invocation even if the operation is later
+released. Balance records the charge and releases any unused funds.
 
 Rows are never deleted; identity columns never change; triggers allow only
 the transitions above. Nothing expires on a timer.
@@ -47,31 +41,8 @@ from __future__ import annotations
 import sqlite3
 
 METERED_AUTH_STATES = ("reserved", "claimed", "settled", "cancelled", "denied")
-#: States whose full maximum counts against the grant.
-METERED_OPEN_STATES = ("reserved", "claimed")
 
 METERED_AUTH_SCHEMA_STATEMENTS: tuple[str, ...] = (
-    """
-    CREATE TABLE IF NOT EXISTS metered_grant_limits (
-        grant_id           TEXT PRIMARY KEY REFERENCES grants(grant_id),
-        asset_code         TEXT NOT NULL,
-        service_id         TEXT NOT NULL,
-        max_total_subunits INTEGER NOT NULL
-                           CHECK (typeof(max_total_subunits) = 'integer'
-                                  AND max_total_subunits > 0),
-        created_at         TEXT NOT NULL
-    )
-    """,
-    """
-    CREATE TRIGGER IF NOT EXISTS metered_grant_limits_no_update
-    BEFORE UPDATE ON metered_grant_limits
-    BEGIN SELECT RAISE(ABORT, 'metered grant limits are immutable'); END
-    """,
-    """
-    CREATE TRIGGER IF NOT EXISTS metered_grant_limits_no_delete
-    BEFORE DELETE ON metered_grant_limits
-    BEGIN SELECT RAISE(ABORT, 'metered grant limits cannot be deleted'); END
-    """,
     """
     CREATE TABLE IF NOT EXISTS metered_authorizations (
         reservation_id         TEXT PRIMARY KEY,

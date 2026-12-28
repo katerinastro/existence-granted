@@ -1609,6 +1609,17 @@ def test_an_issuance_plan_changed_after_planning_is_refused(store, name):
     assert_verified(store)
 
 
+def _finish_historical_fixture(store):
+    """Model an already current ledger with pre-reservation operations."""
+    from common.dbutil import utc_now
+    from services.balance_service.external_schema import EXTERNAL_SCHEMA_STATEMENTS, record_reservation_floor
+
+    with transaction(store.db) as conn:
+        for statement in EXTERNAL_SCHEMA_STATEMENTS:
+            conn.execute(statement)
+        record_reservation_floor(conn, utc_now())
+
+
 def test_a_historic_issuance_sharing_the_funding_reference_blocks_adoption(tmp_path,
                                                                            monkeypatch):
     """Version 6 allowed one funding reference per asset. If two historic
@@ -1623,9 +1634,6 @@ def test_a_historic_issuance_sharing_the_funding_reference_blocks_adoption(tmp_p
         conn.execute("DROP TRIGGER operations_external_credit_gate")
         conn.execute("DROP TRIGGER operations_seq_above_floor")
         conn.execute("DROP TABLE external_reservation_floor")
-        for table in EXTERNAL_TABLES:
-            conn.execute(f"DROP TABLE {table}")
-        conn.execute("PRAGMA user_version = 6")
     rid = receipt_id_for(native_ref_digest("synthbank", native_ref_fingerprint(NATIVE)))
     # Version 6 code did not refuse these names.
     monkeypatch.setattr(store_module, "_refuse_external_reservation", lambda **kwargs: None)
@@ -1639,6 +1647,7 @@ def test_a_historic_issuance_sharing_the_funding_reference_blocks_adoption(tmp_p
     store.issue(OWNER, "legacy-b", asset_code=ASSET_B, amount=CREDIT,
                 to_account_id="wallet-alice-b", funding_ref=funding_ref_for(rid))
     monkeypatch.undo()
+    _finish_historical_fixture(store)
     store.close()
 
     upgraded = BalanceStore(path)
@@ -3119,17 +3128,13 @@ async def test_trusted_log_refuses_malformed_external_records(config, name):
 # --------------------------------------------------------------------------
 
 
-def test_version_6_balance_database_gains_external_receipts(tmp_path):
+def test_current_balance_keeps_external_receipt_guards_after_restart(tmp_path):
     path = tmp_path / "balance.db"
     store = BalanceStore(path)
     store.define_asset(OWNER, ASSET)
     store.open_account(OWNER, "wallet-x", asset_code=ASSET, owner_ref="someone")
     store.issue(OWNER, "fund-x", asset_code=ASSET, amount=7, to_account_id="wallet-x",
                 funding_ref="funding-x")
-    with transaction(store.db) as conn:
-        for table in EXTERNAL_TABLES:
-            conn.execute(f"DROP TABLE {table}")
-        conn.execute("PRAGMA user_version = 6")
     before = [tuple(r) for r in store.db.execute("SELECT * FROM operations ORDER BY seq")]
     store.close()
 
@@ -3173,9 +3178,6 @@ def test_operations_legal_before_version_7_stay_valid_and_replayable(tmp_path, m
         conn.execute("DROP TRIGGER operations_external_credit_gate")
         conn.execute("DROP TRIGGER operations_seq_above_floor")
         conn.execute("DROP TABLE external_reservation_floor")
-        for table in EXTERNAL_TABLES:
-            conn.execute(f"DROP TABLE {table}")
-        conn.execute("PRAGMA user_version = 6")
     someone = TrustedCaller("someone")
 
     def legacy_issue(s):
@@ -3199,6 +3201,7 @@ def test_operations_legal_before_version_7_stay_valid_and_replayable(tmp_path, m
     monkeypatch.setattr(store_module, "_refuse_external_reservation", lambda **kwargs: None)
     originals = {name: call(store) for name, call in legacy.items()}
     monkeypatch.undo()
+    _finish_historical_fixture(store)
     store.close()
 
     upgraded = BalanceStore(path)

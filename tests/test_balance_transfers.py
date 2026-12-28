@@ -37,11 +37,12 @@ from common.config import (
 from common.dbutil import transaction
 from common.redact import PLACEHOLDER, default_redactor
 from common.sockrpc import CallContext, RpcClient, RpcError
+from common.reservation_reply import reservation_reference
 from common.transfer_intent import intent_digest
 from services.auth_service.accounts import create_account, create_execution
 from services.auth_service.service import AuthService
 from services.auth_service.store import RESERVATION_TTL_SECONDS
-from services.balance_service.metered_schema import METERED_TABLES
+from services.balance_service.errors import SchemaError
 from services.balance_service.store import (
     CAP_ISSUE,
     CAP_SETUP,
@@ -161,10 +162,10 @@ async def new_payer(auth: AuthService, cfg, wallet: str) -> Payer:
     return Payer(account_id, execution_id, issued["token"], wallet)
 
 
-async def transfer_grant(w, who: Payer, max_total: int, **extra) -> dict:
+async def transfer_grant(w, who: Payer, **extra) -> dict:
     return await w.auth.create_grant(ctx(w.cfg, Role.DASH), {
         "capability": BALANCE_TRANSFER_CAPABILITY, "account_id": who.account_id,
-        "asset_code": ASSET, "max_total_subunits": max_total, **extra,
+        "asset_code": ASSET, **extra,
     })
 
 
@@ -180,7 +181,7 @@ def snapshot_balance(store: BalanceStore) -> dict[str, list[tuple]]:
 def snapshot_auth(auth: AuthService) -> dict[str, list[tuple]]:
     return {
         t: [tuple(r) for r in auth.store.db.execute(f"SELECT * FROM {t} ORDER BY rowid")]
-        for t in ("grants", "transfer_authorizations", "transfer_grant_limits")
+        for t in ("grants", "transfer_authorizations", "wallet_permissions")
     }
 
 
@@ -277,7 +278,7 @@ async def world(config, tmp_path):
     store.issue(FUNDER, "fund-b", asset_code=ASSET, amount=3 * UNIT,
                 to_account_id="wallet-b", funding_ref="funding-b")
     w.supply = 13 * UNIT
-    w.grant = await transfer_grant(w, alice, 5 * UNIT)
+    w.grant = await transfer_grant(w, alice)
     yield w
     w.store.close()
     w.auth.store.db.close()
@@ -318,7 +319,7 @@ async def test_shipped_config_does_not_enable_transfers(config, tmp_path):
             ("issue_token", {"capability": BALANCE_TRANSFER_CAPABILITY, "account_id": account_id,
                              "execution_id": execution_id, "bound_ip": IP}),
             ("create_grant", {"capability": BALANCE_TRANSFER_CAPABILITY, "account_id": account_id,
-                              "asset_code": ASSET, "max_total_subunits": UNIT}),
+                              "asset_code": ASSET}),
         ):
             with pytest.raises(RpcError) as excinfo:
                 await getattr(auth, verb)(ctx(cfg, Role.DASH), args)
@@ -460,10 +461,8 @@ async def test_transfer_completes_exactly_once(world):
     assert (row["state"], row["operation_id"], row["grant_id"]) == (
         "completed", view["operation_id"], world.grant["grant_id"],
     )
-    limits = world.auth.store.transfer_limits(world.grant["grant_id"])
-    assert (limits["committed_subunits"], limits["remaining_subunits"]) == (
-        amount, 5 * UNIT - amount,
-    )
+    limits = check_totals(world.auth.store, world.grant["grant_id"])
+    assert limits["committed_subunits"] == amount
     assert limits["invocations_used"] == 1
     assert_consistent(world)
 
@@ -622,32 +621,25 @@ async def test_reads_and_transfers_stay_separate(world):
 # --------------------------------------------------------------------------
 
 
-async def test_grant_limit_is_exact_and_released_on_refusal(world):
-    grant = world.grant["grant_id"]
-    assert (await submit(world, world.alice, "t-1", 3 * UNIT))["state"] == "completed"
-    over = await submit(world, world.alice, "t-2", 2 * UNIT + 1)
-    assert (over["state"], over["reason"]) == ("denied", "grant_exhausted")
-
-    # A cancelled transfer releases its share of the limit.
+async def test_exact_funds_and_release_on_cancellation(world):
+    alice = world.alice
+    assert (await submit(world, alice, "t-1", 3 * UNIT))["state"] == "completed"
+    assert (await submit_error(world, alice, "t-2", 7 * UNIT + 1)).code == "insufficient_funds"
     world.authority.faults["transfer_claim"] = ["down"]
-    held = await submit(world, world.alice, "t-3", 2 * UNIT)
-    assert held["state"] == "held"
-    assert world.auth.store.transfer_limits(grant)["remaining_subunits"] == 0
-    assert (await cancel(world, world.alice, "t-3"))["state"] == "cancelled"
-    assert world.auth.store.transfer_limits(grant)["remaining_subunits"] == 2 * UNIT
-
-    # Exactly up to the limit.
-    assert (await submit(world, world.alice, "t-4", 2 * UNIT))["state"] == "completed"
-    limits = world.auth.store.transfer_limits(grant)
-    assert (limits["committed_subunits"], limits["remaining_subunits"]) == (5 * UNIT, 0)
-    last = await submit(world, world.alice, "t-5", 1)
-    assert last["reason"] == "grant_exhausted"
-    assert bal(world, "wallet-a")[0] == 5 * UNIT
+    assert (await submit(world, alice, "t-3", 7 * UNIT))["state"] == "held"
+    assert bal(world, "wallet-a") == (7 * UNIT, 7 * UNIT, 0)
+    assert (await submit_error(world, alice, "over", 1)).code == "insufficient_funds"
+    assert (await cancel(world, alice, "t-3"))["state"] == "cancelled"
+    assert bal(world, "wallet-a") == (7 * UNIT, 0, 7 * UNIT)
+    assert (await submit(world, alice, "t-4", 7 * UNIT))["state"] == "completed"
+    assert (await submit_error(world, alice, "t-5", 1)).code == "insufficient_funds"
+    assert bal(world, "wallet-a") == (0, 0, 0)
+    assert check_totals(world.auth.store, world.grant["grant_id"])["committed_subunits"] == 10 * UNIT
     assert_consistent(world)
 
 
 async def test_invocations_expiry_and_asset_bind(world):
-    await transfer_grant(world, world.bob, 100 * UNIT, max_invocations=1)
+    await transfer_grant(world, world.bob, max_invocations=1)
     assert (await submit(world, world.bob, "b-1", 1, to="wallet-c"))["state"] == "completed"
     second = await submit(world, world.bob, "b-2", 1, to="wallet-c")
     assert (second["state"], second["reason"]) == ("denied", "grant_exhausted")
@@ -655,7 +647,7 @@ async def test_invocations_expiry_and_asset_bind(world):
     # A grant for another asset does not authorize this one.
     await world.auth.create_grant(ctx(world.cfg, Role.DASH), {
         "capability": BALANCE_TRANSFER_CAPABILITY, "account_id": world.carol.account_id,
-        "asset_code": OTHER_ASSET, "max_total_subunits": UNIT,
+        "asset_code": OTHER_ASSET,
     })
     world.store.issue(FUNDER, "fund-c", asset_code=ASSET, amount=UNIT,
                       to_account_id="wallet-c", funding_ref="funding-c")
@@ -675,9 +667,9 @@ async def test_invocations_expiry_and_asset_bind(world):
 async def test_unsupported_grant_forms_are_refused_not_ignored(world):
     dash = ctx(world.cfg, Role.DASH)
     base = {"capability": BALANCE_TRANSFER_CAPABILITY, "account_id": world.bob.account_id,
-            "asset_code": ASSET, "max_total_subunits": UNIT}
+            "asset_code": ASSET}
     for bad in ({"max_spend_usd": 10.0}, {"delegatable": True}, {"scope": {"max": 1}},
-                {"max_total_subunits": 1.5}, {"max_total_subunits": 0},
+                {"max_total_subunits": UNIT}, {"max_total_subunits": 1.5}, {"max_total_subunits": 0},
                 {"max_total_subunits": True}, {"max_total_subunits": None},
                 {"max_total_subunits": 2**63}, {"asset_code": "synth"},
                 {"expires_in_days": 0}, {"max_invocations": -1}, {"note": "x"}):
@@ -689,7 +681,7 @@ async def test_unsupported_grant_forms_are_refused_not_ignored(world):
     ).fetchone()[0] == 0
 
     # Grants of the transfer capability written by other paths (legacy USD
-    # ceiling, delegatable, no exact limit) are refused at use.
+    # ceiling, delegatable, no wallet permission) are refused at use.
     store = world.auth.store
     store.create_grant(capability=BALANCE_TRANSFER_CAPABILITY, scope={},
                        created_by="OWNER", account_id=world.bob.account_id,
@@ -735,7 +727,7 @@ async def test_freeze_before_the_claim_voids_the_hold(world):
     assert bal(world, "wallet-a") == (10 * UNIT, 0, 10 * UNIT)
     assert bal(world, "wallet-b") == (3 * UNIT, 0, 3 * UNIT)
     assert auth_row(world, world.alice, "t-1")["state"] == "denied"
-    assert world.auth.store.transfer_limits(world.grant["grant_id"])["committed_subunits"] == 0
+    assert check_totals(world.auth.store, world.grant["grant_id"])["committed_subunits"] == 0
 
     # Unfreezing does not revive the denied claim.
     world.auth.store.unfreeze(actor="OWNER", reason="synthetic")
@@ -846,7 +838,7 @@ async def test_lost_reservation_reply_is_recovered_once(world):
     assert world.auth.store.db.execute(
         "SELECT COUNT(*) FROM transfer_authorizations"
     ).fetchone()[0] == 1
-    assert world.auth.store.transfer_limits(world.grant["grant_id"])["invocations_used"] == 1
+    assert check_totals(world.auth.store, world.grant["grant_id"])["invocations_used"] == 1
     assert bal(world, "wallet-b")[0] == 4 * UNIT
     assert_consistent(world)
 
@@ -943,7 +935,7 @@ async def test_cancel_before_auth_saw_the_reservation_leaves_a_tombstone(world):
     intent = world.transfers._intent(row)
     late = world.auth.store.transfer_reserve(intent=intent, token_id=row["token_id"])
     assert late["outcome"] == "cancelled"
-    assert world.auth.store.transfer_limits(world.grant["grant_id"])["invocations_used"] == 0
+    assert check_totals(world.auth.store, world.grant["grant_id"])["invocations_used"] == 0
     assert_consistent(world)
 
 
@@ -965,7 +957,7 @@ async def test_funds_checked_before_and_at_the_hold(world):
         "cancelled", "insufficient_funds", None,
     )
     assert auth_row(world, world.alice, "t-1")["state"] == "cancelled"
-    assert world.auth.store.transfer_limits(world.grant["grant_id"])["committed_subunits"] == 0
+    assert check_totals(world.auth.store, world.grant["grant_id"])["committed_subunits"] == 0
     assert bal(world, "wallet-a") == (UNIT, 0, UNIT)
     assert_consistent(world)
 
@@ -1018,7 +1010,9 @@ async def test_reconcile_with_transfers_disabled_releases_nothing(world):
 # --------------------------------------------------------------------------
 
 
-async def test_concurrent_transfers_respect_the_limit(world):
+async def test_concurrent_transfers_respect_invocation_limit(world):
+    world.auth.store.revoke_grant(world.grant["grant_id"], "replace")
+    await transfer_grant(world, world.alice, max_invocations=5)
     results = await asyncio.gather(*(
         submit(world, world.alice, f"c-{i}", UNIT) for i in range(12)
     ))
@@ -1031,7 +1025,7 @@ async def test_concurrent_transfers_respect_the_limit(world):
 
 
 async def test_concurrent_transfers_respect_available_funds(world):
-    await transfer_grant(world, world.bob, 100 * UNIT)
+    await transfer_grant(world, world.bob)
     results = await asyncio.gather(*(
         submit(world, world.bob, f"f-{i}", UNIT, to="wallet-c") for i in range(5)
     ), return_exceptions=True)
@@ -1066,7 +1060,7 @@ async def test_concurrent_duplicates_move_money_once(world):
 
 
 # --------------------------------------------------------------------------
-# Review findings: durable initial denials; fair bounded reconciliation
+# Regression coverage: durable initial denials; fair bounded reconciliation
 # --------------------------------------------------------------------------
 
 
@@ -1094,7 +1088,11 @@ class GatedAuth(DirectAuth):
         fake = self.unrecorded_denials.pop(0) if self.unrecorded_denials else None
         if fake is not None:
             self.calls.append(verb)
-            result = {"outcome": "denied", "reservation_id": None, "grant_id": None,
+            # Model the same unrecorded denial using the current wire format.
+            rid = "xres_" + "0" * 48
+            ref = reservation_reference("transfer", intent_digest(args["intent"]), rid, "denied")
+            result = {"outcome": "denied", "reservation_id": rid, "grant_id": None,
+                      "reservation_ref": ref,
                       "reason": fake, "operation_id": None}
         else:
             result = await super().transfer_call(verb, **args)
@@ -1139,7 +1137,7 @@ async def test_initial_denial_is_durable_and_idempotent_for_the_intent(world):
 
     # Authority appears afterwards: the same intent stays denied, on both
     # sides, and nothing is reserved, counted or consumed for it.
-    grant = await transfer_grant(world, bob, 10 * UNIT)
+    grant = await transfer_grant(world, bob)
     before = snapshot_balance(world.store), snapshot_auth(world.auth)
     assert await submit(world, bob, "b-1", UNIT, to="wallet-c") == view
     row = world.transfers._row(bob.account_id, "b-1")
@@ -1151,7 +1149,7 @@ async def test_initial_denial_is_durable_and_idempotent_for_the_intent(world):
     assert store.transfer_cancel(intent=intent, reason="probe")["outcome"] == "denied"
     assert store.transfer_reserve(intent={**intent, "amount": 2}, token_id="x")["outcome"] == "conflict"
     assert (snapshot_balance(world.store), snapshot_auth(world.auth)) == before
-    limits = store.transfer_limits(grant["grant_id"])
+    limits = check_totals(store, grant["grant_id"])
     assert (limits["committed_subunits"], limits["invocations_used"]) == (0, 0)
     with pytest.raises(sqlite3.DatabaseError):
         with transaction(store.db) as conn:
@@ -1170,7 +1168,7 @@ async def test_initial_denial_is_durable_and_idempotent_for_the_intent(world):
     store.unfreeze(actor="OWNER", reason="synthetic")
     again = store.transfer_reserve(intent=world.transfers._intent(row), token_id=row["token_id"])
     assert (again["outcome"], again["reason"]) == ("denied", "frozen")
-    assert store.transfer_limits(world.grant["grant_id"])["committed_subunits"] == 0
+    assert check_totals(store, world.grant["grant_id"])["committed_subunits"] == 0
     assert (await world.transfers.reconcile())["examined"] == 0
     assert_consistent(world)
 
@@ -1189,11 +1187,9 @@ async def test_initial_denial_is_audited_without_amounts(world):
 
 
 async def test_delayed_replies_around_an_initial_denial_leave_no_reservation(world):
-    """Two drivers of one request (resubmission, reconcile) race a change of
-    capacity. Driver A is denied (grant exhausted); capacity frees; driver B
-    asks again; A's denial is applied first, then B's delayed reply arrives.
-    Before the fix, B created a reservation that Balance, already final,
-    never resolved: it counted against the grant forever."""
+    """After a durable denial a fresh permission must not revive the same request."""
+    world.auth.store.revoke_grant(world.grant["grant_id"], "replace")
+    world.grant = await transfer_grant(world, world.alice, max_invocations=1)
     gated = GatedAuth(world.auth, ctx(world.cfg, Role.BALANCE))
     use_authority(world, gated)
     grant = world.grant["grant_id"]
@@ -1204,7 +1200,8 @@ async def test_delayed_replies_around_an_initial_denial_leave_no_reservation(wor
     reached_b, release_b = gated.gate()
     task_a = asyncio.create_task(submit(world, world.alice, "t-2", 2 * UNIT))
     await reached_a.wait()                                   # Auth answered A: no room
-    assert (await cancel(world, world.alice, "t-1"))["state"] == "cancelled"  # room again
+    assert (await cancel(world, world.alice, "t-1"))["state"] == "cancelled"
+    await transfer_grant(world, world.alice)
     task_b = asyncio.create_task(submit(world, world.alice, "t-2", 2 * UNIT))
     await reached_b.wait()                                   # Auth answered B
     release_a.set()
@@ -1219,8 +1216,8 @@ async def test_delayed_replies_around_an_initial_denial_leave_no_reservation(wor
     assert world.auth.store.db.execute(
         "SELECT COUNT(*) FROM transfer_authorizations WHERE state IN ('reserved', 'claimed')"
     ).fetchone()[0] == 0
-    limits = world.auth.store.transfer_limits(grant)
-    assert (limits["committed_subunits"], limits["remaining_subunits"]) == (0, 5 * UNIT)
+    limits = check_totals(world.auth.store, grant)
+    assert limits["committed_subunits"] == 0
     assert limits["invocations_used"] == 1  # t-1 only
     assert bal(world, "wallet-a") == (10 * UNIT, 0, 10 * UNIT)
     assert (await world.transfers.reconcile())["examined"] == 0
@@ -1251,14 +1248,58 @@ async def test_reservation_after_an_unrecorded_denial_is_cancelled(world):
     assert view_b == view_a  # the Balance record stays final as it was
     row = auth_row(world, world.alice, "t-1")
     assert (row["state"], row["reason"]) == ("cancelled", "released_without_hold")
-    assert world.auth.store.transfer_limits(world.grant["grant_id"])["committed_subunits"] == 0
+    assert check_totals(world.auth.store, world.grant["grant_id"])["committed_subunits"] == 0
     assert bal(world, "wallet-a") == (10 * UNIT, 0, 10 * UNIT)
     assert_consistent(world)
 
 
+async def test_transfer_round_survives_restart_and_continuous_arrivals(world):
+    async def hold(rid):
+        world.authority.faults["transfer_claim"] = ["down"]
+        assert (await submit(world, world.alice, rid, UNIT))["state"] == "held"
+
+    await hold("r1")
+    await hold("r2")
+    world.authority.faults["transfer_claim"] = ["down"]
+    assert (await world.transfers.reconcile(limit=1))["unresolved"] == 1
+
+    # Auth recovers for retries. Each pass gets another interrupted request.
+    for arrival, expected in (("r3", "r2"), ("r4", "r1")):
+        await hold(arrival)
+        world.store.close()
+        open_world(world)
+        assert await world.transfers.reconcile(limit=1) == {
+            "examined": 1, "resolved": 1, "unresolved": 0,
+        }
+        assert world.transfers._row(world.alice.account_id, expected)["state"] == "completed"
+        assert world.transfers._row(world.alice.account_id, arrival)["state"] == "held"
+    assert bal(world, "wallet-b")[0] == 5 * UNIT
+    assert_consistent(world)
+
+
+async def test_transfer_round_excludes_late_arrival_inside_same_timestamp(world, monkeypatch):
+    from services.balance_service import transfers
+
+    now = transfers.utc_now()
+    monkeypatch.setattr(transfers, "utc_now", lambda: now)
+    for rid in ("r1", "r3", "r2"):
+        world.authority.faults["transfer_claim"] = ["down"]
+        assert (await submit(world, world.alice, rid, UNIT))["state"] == "held"
+        if rid == "r3":
+            assert world.store._next_batch("transfer", 1)[0]["request_id"] == "r1"
+
+    # r2 sorts inside the first round, but arrived after it started.
+    def take(limit):
+        return [r["request_id"] for r in world.store._next_batch("transfer", limit)]
+
+    assert take(3) == ["r3", "r1"]  # wrap, stopping before a duplicate r3
+    assert take(1) == ["r3"]
+    assert take(1) == ["r2"]
+    assert take(4) == ["r1", "r3", "r2"]
+    assert bal(world, "wallet-a")[1] == 3 * UNIT
+
+
 async def test_bounded_reconcile_reaches_newer_transfers_behind_stuck_ones(world):
-    # Ids sort in submission order, so the rotation order is fixed even if
-    # two requests share a created_at timestamp.
     old = {"r1-old", "r2-old"}
     stuck = StuckClaims(world.auth, ctx(world.cfg, Role.BALANCE), set(old))
     use_authority(world, stuck)
@@ -1307,6 +1348,22 @@ async def test_bounded_reconcile_reaches_newer_transfers_behind_stuck_ones(world
     assert_consistent(world)
 
 
+async def test_transfer_and_purchase_advance_only_their_own_cursor(world):
+    world.authority.faults["transfer_claim"] = ["down"]
+    assert (await submit(world, world.alice, "t-1", UNIT))["state"] == "held"
+    db = world.store.db
+    with transaction(db) as conn:
+        conn.execute("INSERT INTO purchase_reconcile_cursor VALUES (1, 'a', 'b', 'c', 'd', 4)")
+    assert world.store._next_batch("purchase", 1) == []
+    with pytest.raises(ValueError, match="unknown request type"):
+        world.store._next_batch("unknown", 1)
+    assert db.execute("SELECT COUNT(*) FROM transfer_reconcile_cursor").fetchone()[0] == 0
+    assert [r["request_id"] for r in world.store._next_batch("transfer", 1)] == ["t-1"]
+    assert world.store._next_batch("purchase", 1) == []
+    assert db.execute("SELECT request_id FROM transfer_reconcile_cursor").fetchone()[0] == "t-1"
+    assert tuple(db.execute("SELECT * FROM purchase_reconcile_cursor").fetchone()) == (1, "a", "b", "c", "d", 4)
+
+
 async def test_reconcile_cursor_is_one_position_without_amounts(world):
     world.authority.faults["transfer_claim"] = ["down"]
     await submit(world, world.alice, "t-1", 2 * UNIT + 7)
@@ -1315,37 +1372,118 @@ async def test_reconcile_cursor_is_one_position_without_amounts(world):
     rows = world.store.db.execute("SELECT * FROM transfer_reconcile_cursor").fetchall()
     assert len(rows) == 1
     assert set(rows[0].keys()) == {
-        "singleton", "created_at", "account_id", "request_id", "updated_at",
+        "singleton", "created_at", "account_id", "request_id", "updated_at", "round_end",
     }
     assert str(2 * UNIT + 7) not in repr(tuple(rows[0]))
     with pytest.raises(sqlite3.IntegrityError):
         with transaction(world.store.db) as conn:
             conn.execute(
-                "INSERT INTO transfer_reconcile_cursor VALUES (2, 'x', 'y', 'z', 'w')"
+                "INSERT INTO transfer_reconcile_cursor VALUES (2, 'x', 'y', 'z', 'w', 1)"
             )
 
 
-def test_version_2_balance_database_gains_the_reconcile_cursor(tmp_path):
+@pytest.mark.parametrize("kind", ["transfer", "purchase"])
+def test_current_balance_adds_round_boundary_and_uses_pending_index(tmp_path, kind):
     path = tmp_path / "balance.db"
     store = BalanceStore(path)
-    store.define_asset(ADMIN, ASSET)
-    with transaction(store.db) as conn:
-        for table in METERED_TABLES:
-            conn.execute(f"DROP TABLE {table}")  # version 5
-        for table in ("purchase_reconcile_cursor", "purchase_requests", "purchase_offers"):
-            conn.execute(f"DROP TABLE {table}")  # version 4
-        conn.execute("DROP TABLE transfer_reconcile_cursor")
-        conn.execute("PRAGMA user_version = 2")
-    store.close()
-    reopened = BalanceStore(path)
     try:
-        assert reopened.db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
-        assert reopened.db.execute(
-            "SELECT COUNT(*) FROM transfer_reconcile_cursor"
-        ).fetchone()[0] == 0
-        assert reopened.verify()["ok"] is True
+        # Simulate this schema version with a position but no round boundary.
+        with transaction(store.db) as conn:
+            conn.execute(f"DROP INDEX ix_{kind}_pending_order")
+            conn.execute(f"CREATE INDEX ix_{kind}_pending ON {kind}_requests"
+                         "(created_at, account_id, request_id) WHERE state = 'held'")
+            conn.execute(f"ALTER TABLE {kind}_reconcile_cursor DROP COLUMN round_end")
+            conn.execute(f"INSERT INTO {kind}_reconcile_cursor VALUES (1, 'a', 'b', 'c', 'd')")
     finally:
-        reopened.close()
+        store.close()
+
+    store = BalanceStore(path)
+    try:
+        db = store.db
+        row = db.execute(f"SELECT * FROM {kind}_reconcile_cursor").fetchone()
+        assert tuple(row) == (1, "a", "b", "c", "d", 0)
+        assert f"ix_{kind}_pending" not in {
+            r[1] for r in db.execute(f"PRAGMA index_list({kind}_requests)")
+        }
+        statements = []
+        db.set_trace_callback(statements.append)
+        assert store._next_batch(kind, 1) == []
+        db.set_trace_callback(None)
+        queries = [q for q in statements if f"FROM {kind}_requests" in q and "ORDER BY" in q]
+        assert queries
+        for query in queries:
+            plan = " ".join(r[3] for r in db.execute("EXPLAIN QUERY PLAN " + query))
+            assert f"ix_{kind}_pending_order" in plan and "TEMP B-TREE" not in plan
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("kind", ["transfer", "purchase"])
+@pytest.mark.parametrize("has_tail", [False, True])
+async def test_resumed_batch_seeks_past_late_arrivals(world, kind, has_tail):
+    # Populate the real request tables without running thousands of Auth calls.
+    with transaction(world.store.db) as conn:
+        if kind == "purchase":
+            conn.execute(
+                "INSERT INTO purchase_offers VALUES "
+                "('offer', 'svc', ?, 1, 'svc-revenue', 't', 'admin', NULL)", (ASSET,)
+            )
+            fields = "service_id, offer_id, request_ref, beneficiary_account_id, fulfillment_id"
+            values = "'svc', 'offer', :rid, 'svc-revenue', :rid"
+        else:
+            fields, values = "payee_account_id", "'wallet-b'"
+        insert = (
+            f"INSERT INTO {kind}_requests (account_id, request_id, intent_digest, execution_id, "
+            f"token_id, payer_account_id, asset_code, amount, state, created_at, updated_at, {fields}) "
+            f"VALUES (:owner, :rid, :rid, 'exec', 'token', 'wallet-a', :asset, 1, "
+            f"'reserving', 't', 't', {values})"
+        )
+
+        def row(rid):
+            return {"owner": world.alice.account_id, "rid": rid, "asset": ASSET}
+
+        conn.execute(insert, row("a"))
+        if has_tail:
+            conn.execute(insert, row("z"))
+
+    assert world.store._next_batch(kind, 1)[0]["request_id"] == "a"
+    with transaction(world.store.db) as conn:
+        conn.executemany(insert, (row(f"b{i:04}") for i in range(4000)))
+    world.store.close()
+    world.store = BalanceStore(world.db_path)
+    db = world.store.db
+
+    # Count SQLite work, independent of machine speed. With the old index
+    # even limit=1 walked all 4,000 new rows before reaching z or wrapping.
+    ticks = 0
+
+    def progress():
+        nonlocal ticks
+        ticks += 1
+        return 0
+
+    db.set_progress_handler(progress, 100)
+    try:
+        batch = world.store._next_batch(kind, 1)
+    finally:
+        db.set_progress_handler(None, 0)
+    assert [r["request_id"] for r in batch] == (["z"] if has_tail else ["a"])
+    assert ticks < 20
+    if has_tail:
+        assert world.store._next_batch(kind, 1)[0]["request_id"] == "a"
+        assert world.store._next_batch(kind, 1)[0]["request_id"] == "z"
+    assert world.store._next_batch(kind, 1)[0]["request_id"] == "b0000"
+
+
+def test_fresh_balance_creates_the_reconcile_cursor_without_upgrades(tmp_path):
+    path = tmp_path / "balance.db"
+    store = BalanceStore(path)
+    try:
+        assert store.db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+        assert store.db.execute("SELECT COUNT(*) FROM transfer_reconcile_cursor").fetchone()[0] == 0
+        assert store.verify()["ok"] is True
+    finally:
+        store.close()
     BalanceStore.open_read_only(path).close()
 
 
@@ -1377,7 +1515,24 @@ _PRE_DENIAL_TABLE = """
 """
 
 
-async def test_existing_auth_transfer_table_is_rebuilt_with_rows_intact(world):
+async def test_pre_denial_auth_layout_is_refused_without_losing_a_reservation(world):
+    world.authority.faults["transfer_claim"] = ["down"]
+    await submit(world, world.alice, "t-1", UNIT)
+    db = world.auth.store.db
+    with transaction(db) as conn:
+        rows = [tuple(r) for r in conn.execute("SELECT * FROM transfer_authorizations")]
+        assert len(rows) == 1
+        conn.execute("DROP TABLE transfer_authorizations")
+        conn.execute(_PRE_DENIAL_TABLE)
+        marks = ",".join("?" for _ in rows[0])
+        conn.executemany(f"INSERT INTO transfer_authorizations VALUES ({marks})", rows)
+    before = list(db.iterdump())
+    with pytest.raises(RuntimeError, match="unsupported transfer authorization"):
+        AuthService(world.cfg)
+    assert list(db.iterdump()) == before
+
+
+async def test_current_auth_transfer_table_retains_rows_and_guards_on_restart(world):
     world.authority.faults["transfer_claim"] = ["down"]
     await submit(world, world.alice, "t-1", UNIT)                 # reserved
     await submit(world, world.alice, "t-2", UNIT)                 # completed
@@ -1385,17 +1540,8 @@ async def test_existing_auth_transfer_table_is_rebuilt_with_rows_intact(world):
     await submit(world, world.alice, "t-3", UNIT)
     await cancel(world, world.alice, "t-3")                       # tombstone
     db = world.auth.store.db
-    with transaction(db) as conn:
-        rows = [tuple(r) for r in conn.execute(
-            "SELECT * FROM transfer_authorizations ORDER BY rowid")]
-        for name in ("transfer_auth_identity_immutable", "transfer_auth_transitions",
-                     "transfer_auth_no_delete"):
-            conn.execute(f"DROP TRIGGER {name}")
-        conn.execute("DROP INDEX ix_transfer_auth_grant")
-        conn.execute("DROP TABLE transfer_authorizations")
-        conn.execute(_PRE_DENIAL_TABLE)
-        placeholders = ",".join("?" for _ in rows[0])
-        conn.executemany(f"INSERT INTO transfer_authorizations VALUES ({placeholders})", rows)
+    rows = [tuple(r) for r in db.execute(
+        "SELECT * FROM transfer_authorizations ORDER BY rowid")]
     db.close()
     world.store.close()
 
@@ -1423,7 +1569,7 @@ async def test_existing_auth_transfer_table_is_rebuilt_with_rows_intact(world):
                 "created_at) VALUES ('r','a','q','d','e','p','y','SYNTH',1,'tok',NULL,"
                 "'reserved','now')"
             )
-    # Recovery continues on the rebuilt table, and denials are now recorded.
+    # Recovery continues on the current table, and denials are now recorded.
     assert (await world.transfers.reconcile())["resolved"] == 1
     assert (await submit(world, world.bob, "b-1", 1, to="wallet-c"))["state"] == "denied"
     assert auth_row(world, world.bob, "b-1")["state"] == "denied"
@@ -1459,40 +1605,26 @@ async def test_transfer_records_are_immutable(world):
     assert_consistent(world)
 
 
-def test_version_1_balance_database_gains_transfers(tmp_path):
+@pytest.mark.parametrize("version", [1, 2, 3, 4, 5, 6])
+def test_old_balance_format_is_refused_without_touching_the_ledger(tmp_path, version):
     path = tmp_path / "balance.db"
     store = BalanceStore(path)
     store.define_asset(ADMIN, ASSET)
     store.open_account(ADMIN, "wallet-x", asset_code=ASSET, owner_ref="someone")
     store.issue(FUNDER, "fund-x", asset_code=ASSET, amount=UNIT,
                 to_account_id="wallet-x", funding_ref="funding-x")
-    with transaction(store.db) as conn:
-        for name in ("transfer_requests_no_delete", "transfer_requests_terminal",
-                     "transfer_requests_transitions", "transfer_requests_links_set_once",
-                     "transfer_requests_identity_immutable"):
-            conn.execute(f"DROP TRIGGER {name}")
-        conn.execute("DROP INDEX ix_transfer_requests_state")
-        conn.execute("DROP TABLE transfer_requests")
-        conn.execute("DROP TABLE transfer_reconcile_cursor")
-        for table in METERED_TABLES:
-            conn.execute(f"DROP TABLE {table}")  # version 5
-        for table in ("purchase_reconcile_cursor", "purchase_requests", "purchase_offers"):
-            conn.execute(f"DROP TABLE {table}")  # version 4
-        conn.execute("PRAGMA user_version = 1")
+    store.db.execute(f"PRAGMA user_version = {version}")
+    before = list(store.db.iterdump())
     store.close()
-
-    reopened = BalanceStore(path)
+    for opener in (BalanceStore, BalanceStore.open_read_only):
+        with pytest.raises(SchemaError, match="unsupported balance schema version"):
+            opener(path)
+    probe = sqlite3.connect(path)
     try:
-        assert reopened.db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
-        assert reopened.db.execute("SELECT COUNT(*) FROM transfer_requests").fetchone()[0] == 0
-        assert reopened.db.execute(
-            "SELECT COUNT(*) FROM transfer_reconcile_cursor"
-        ).fetchone()[0] == 0
-        assert reopened.get_balance(SYSTEM, "wallet-x")["posted"] == UNIT
-        assert reopened.verify()["ok"] is True
+        assert probe.execute("PRAGMA user_version").fetchone()[0] == version
+        assert list(probe.iterdump()) == before
     finally:
-        reopened.close()
-    BalanceStore.open_read_only(path).close()
+        probe.close()
 
 
 def test_intent_digest_binds_every_field():
@@ -1557,7 +1689,7 @@ async def test_transfer_over_real_sockets_in_development(config, tmp_path):
             execution_id=payer_exec, bound_ip=IP,
         ))["token"]
         await rpc.call("create_grant", capability=BALANCE_TRANSFER_CAPABILITY,
-                       account_id=payer, asset_code=ASSET, max_total_subunits=2 * UNIT)
+                       account_id=payer, asset_code=ASSET)
 
         store.define_asset(ADMIN, ASSET)
         store.open_account(ADMIN, "wallet-p", asset_code=ASSET, owner_ref=payer)
@@ -1596,3 +1728,106 @@ async def test_transfer_over_real_sockets_in_development(config, tmp_path):
         store.close()
         await auth_server.stop()
         auth.store.db.close()
+
+async def test_transfer_changes_ownership_once_and_never_grants_permission(world):
+    a, b = world.alice, world.bob
+    for wallet, topup in (("wallet-a", 90), ("wallet-b", 2)):
+        world.store.issue(FUNDER, "add-" + wallet, asset_code=ASSET, amount=topup * UNIT,
+                          to_account_id=wallet, funding_ref="top-" + wallet)
+        world.supply += topup * UNIT
+    assert [bal(world, u.wallet)[2] for u in (a, b)] == [100 * UNIT, 5 * UNIT]
+    events = count(world.store, "audit_outbox")
+    sent = await submit(world, a, "give", 20 * UNIT)
+    assert sent["state"] == "completed"
+    assert await submit(world, a, "give", 20 * UNIT) == sent
+    assert [bal(world, u.wallet)[2] for u in (a, b)] == [80 * UNIT, 25 * UNIT]
+    with pytest.raises(RpcError) as err:
+        await status(world, b, "give")
+    assert err.value.code == "not_found"
+    refused = await submit(world, b, "before", UNIT, to="wallet-c")
+    assert refused["reason"] == "no_active_grant"
+    await transfer_grant(world, b)
+    assert await submit(world, b, "before", UNIT, to="wallet-c") == refused
+    assert (await submit_error(world, b, "foreign", UNIT, source="wallet-a",
+                               to="wallet-c")).code == "not_found"
+    assert (await submit_error(world, b, "too-much", 26 * UNIT,
+                               to="wallet-c")).code == "insufficient_funds"
+    spent = await submit(world, b, "spend", 25 * UNIT, to="wallet-c")
+    assert spent["state"] == "completed" and spent["operation_id"] != sent["operation_id"]
+    assert await submit(world, b, "spend", 25 * UNIT, to="wallet-c") == spent
+    assert [bal(world, u.wallet)[0] for u in (a, b, world.carol)] == [80 * UNIT, 0, 25 * UNIT]
+    assert count(world.store, "audit_outbox") == events + 4
+    assert_consistent(world)
+
+
+async def test_capped_history_never_becomes_an_uncapped_permission(world):
+    # Recreate a pre-switch database with two earlier holds, only one claimed.
+    a = world.alice
+    world.authority.faults["transfer_claim"] = ["down", "lost"]
+    for rid in ("pending", "claimed"):
+        assert (await submit(world, a, rid, UNIT))["state"] == "held"
+    assert auth_row(world, a, "pending")["state"] == "reserved"
+    assert auth_row(world, a, "claimed")["state"] == "claimed"
+    g = world.grant["grant_id"]
+    with transaction(world.auth.store.db) as db:
+        db.execute("CREATE TABLE transfer_grant_limits(grant_id TEXT PRIMARY KEY, "
+                   "asset_code TEXT, max_total_subunits INTEGER, created_at TEXT)")
+        db.execute("INSERT INTO transfer_grant_limits VALUES (?, ?, ?, ?)", (g, ASSET, 2 * UNIT, "2026-01-01T00:00:00+00:00"))
+        db.execute("DROP TABLE wallet_permissions")
+    world.auth.store.db.close()
+    world.auth = AuthService(world.cfg)
+    use_authority(world, DirectAuth(world.auth, ctx(world.cfg, Role.BALANCE)))
+    assert world.auth.store.transfer_limits(g) is None
+    dash = ctx(world.cfg, Role.DASH)
+    args = {"account_id": a.account_id, "capability": BALANCE_TRANSFER_CAPABILITY}
+    assert await world.auth.grants(dash, args) == []
+    assert (await submit(world, a, "fresh", UNIT))["reason"] == "unsupported_grant"
+    replacement = await transfer_grant(world, a)
+    [active] = await world.auth.grants(dash, args)
+    assert active["grant_id"] == replacement["grant_id"]
+    assert active["asset_code"] == ASSET
+    await world.transfers.reconcile()
+    assert (await status(world, a, "pending"))["reason"] == "grant_inactive"
+    assert (await status(world, a, "claimed"))["state"] == "completed"
+    assert bal(world, "wallet-a") == (9 * UNIT, 0, 9 * UNIT)
+    assert world.auth.store.db.execute("SELECT max_total_subunits FROM transfer_grant_limits "
+                                       "WHERE grant_id=?", (g,)).fetchone()[0] == 2 * UNIT
+    assert (await submit(world, a, "new", 3 * UNIT))["state"] == "completed"
+    assert_consistent(world)
+
+
+async def test_interrupted_permission_setup_leaves_history_closed(world, monkeypatch):
+    from services.auth_service import store as auth_store
+
+    original = auth_store.WALLET_SCHEMA
+    db = world.auth.store.db
+    with transaction(db) as conn:
+        conn.execute("DROP TABLE wallet_permissions")
+    # Interrupt the real startup transaction just after table creation.
+    monkeypatch.setattr(auth_store, "WALLET_SCHEMA", (original[0], "INVALID SQL"))
+    with pytest.raises(sqlite3.OperationalError):
+        AuthService(world.cfg)
+    assert db.execute("SELECT 1 FROM sqlite_master WHERE name='wallet_permissions'").fetchone() is None
+    monkeypatch.setattr(auth_store, "WALLET_SCHEMA", original)
+    reopened = AuthService(world.cfg)
+    try:
+        assert reopened.store.transfer_limits(world.grant["grant_id"]) is None
+        assert reopened.store.db.execute("SELECT COUNT(*) FROM wallet_permissions").fetchone()[0] == 0
+    finally:
+        reopened.store.db.close()
+    assert (await submit(world, world.alice, "refused", UNIT))["reason"] == "unsupported_grant"
+    assert bal(world, "wallet-a") == (10 * UNIT, 0, 10 * UNIT)
+    assert_consistent(world)
+
+
+def check_totals(store, grant_id):
+    # Test-only aggregation of original authorization facts. No Auth budget.
+    fields = store.transfer_limits(grant_id)
+    if fields is None:
+        return None
+    rows = store.db.execute("SELECT * FROM transfer_authorizations WHERE grant_id=?", (grant_id,))
+    fields["committed_subunits"] = sum(
+        row["amount"]
+        for row in rows if row["state"] in ("reserved", "claimed", "completed", "settled")
+    )
+    return fields

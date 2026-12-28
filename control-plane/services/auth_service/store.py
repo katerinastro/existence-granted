@@ -36,11 +36,12 @@ from common.purchase_intent import (
     normalize_purchase_intent,
     purchase_digest,
 )
+from common.reservation_reply import reservation_reference
 from common.transfer_intent import ASSET_RE, intent_digest, normalize_intent
 from .accounts import SCHEMA_STATEMENTS, validate_credential_binding
-from .metered_authority import METERED_OPEN_STATES, ensure_metered_schema
-from .purchase_authority import PURCHASE_COMMITTED_STATES, ensure_purchase_schema
-from .transfer_authority import COMMITTED_STATES, ensure_transfer_schema
+from .metered_authority import ensure_metered_schema
+from .purchase_authority import ensure_purchase_schema
+from .transfer_authority import ensure_transfer_schema
 from .authority_inputs import (
     InvalidAuthorityInput,
     check_amount,
@@ -86,9 +87,6 @@ OPTIONAL_TOKEN_PREFIXES = {
     "balance_metered": "cpbmt",
 }
 
-#: Largest exact monetary transfer limit, in subunits (SQLite INTEGER).
-TRANSFER_LIMIT_MAX = 2**63 - 1
-
 STATE_ACTIVE = "ACTIVE"
 STATE_THROTTLED = "THROTTLED"
 STATE_FROZEN = "FROZEN"
@@ -104,13 +102,8 @@ RESERVATION_TTL_SECONDS = 900
 #: confers authority rather than a record that authority was discussed.
 STANDING_CAPABILITIES = frozenset({"infer", "fetch", "cap", "pkg", "git"})
 
-#: Capabilities whose grants carry an exact subunit limit in their own table
-#: (transfer_grant_limits, purchase_grant_limits, metered_grant_limits) and
-#: are used only by their own protocol (transfer_reserve, purchase_reserve,
-#: metered_reserve). The legacy USD budget path (`reserve`, `_select_grant`)
-#: never reads, counts against or consumes them: a USD ceiling is not a
-#: monetary limit for these, and that path is no authority for them.
-EXACT_LIMIT_CAPABILITIES = frozenset({
+#: Owner-only wallet permissions are separate from legacy USD budgets.
+WALLET_CAPABILITIES = frozenset({
     BALANCE_TRANSFER_CAPABILITY, BALANCE_PURCHASE_CAPABILITY, BALANCE_METERED_CAPABILITY,
 })
 
@@ -121,102 +114,123 @@ _TRANSFER_OPERATION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:\-]{0,127}$")
 _WINDOW_RE = re.compile(r"^(\d+)([smhd])$")
 _WINDOW_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS tokens (
-    token_id    TEXT PRIMARY KEY,
-    token_hash  TEXT NOT NULL UNIQUE,
-    agent_id    TEXT NOT NULL,
-    capability  TEXT NOT NULL,
-    bound_ip    TEXT,
-    issued_at   TEXT NOT NULL,
-    expires_at  TEXT NOT NULL,
-    revoked_at  TEXT,
-    revoked_reason TEXT
-);
-CREATE INDEX IF NOT EXISTS ix_tokens_cap ON tokens(capability, revoked_at);
-
-CREATE TABLE IF NOT EXISTS refresh_credentials (
-    cred_id    TEXT PRIMARY KEY,
-    cred_hash  TEXT NOT NULL UNIQUE,
-    agent_id   TEXT NOT NULL,
-    label      TEXT,
-    issued_at  TEXT NOT NULL,
-    expires_at TEXT NOT NULL,
-    revoked_at TEXT,
-    revoked_reason TEXT
-);
-
-CREATE TABLE IF NOT EXISTS grants (
-    grant_id        TEXT PRIMARY KEY,
-    capability      TEXT NOT NULL,
-    experiment_id   TEXT,
-    request_id      INTEGER,
-    scope           TEXT NOT NULL DEFAULT '{}',
-    max_spend_usd   REAL,
-    max_invocations INTEGER,
-    invocations_used INTEGER NOT NULL DEFAULT 0,
-    created_at      TEXT NOT NULL,
-    expires_at      TEXT,
-    revoked_at      TEXT,
-    created_by      TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS ix_grants_cap ON grants(capability, revoked_at);
-
--- Generic metered usage. One row per settled consumption event. Windows are
--- computed by summing over a time range, so adding a 7d or lifetime horizon
--- later needs no schema change and no backfill.
-CREATE TABLE IF NOT EXISTS usage_events (
-    id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    capability TEXT NOT NULL,
-    meter      TEXT NOT NULL,
-    amount     REAL NOT NULL,
-    ts         TEXT NOT NULL,
-    detail     TEXT,
-    -- Which grant this spend is charged against. NULL for standing
-    -- capabilities, which are governed by the config ceiling alone.
-    grant_id   TEXT
-);
-CREATE INDEX IF NOT EXISTS ix_usage_grant ON usage_events(grant_id, meter);
-CREATE INDEX IF NOT EXISTS ix_usage ON usage_events(capability, meter, ts);
-
--- Open reservations are counted as spent. This is what closes the
--- check-then-use race: N concurrent requests cannot each observe the same
--- remaining budget, because each one's reservation is committed before the
--- next one reads.
-CREATE TABLE IF NOT EXISTS reservations (
-    reservation_id TEXT PRIMARY KEY,
-    capability     TEXT NOT NULL,
-    amount_usd     REAL NOT NULL,
-    settled_usd    REAL,
-    state          TEXT NOT NULL,
-    detail         TEXT,
-    created_at     TEXT NOT NULL,
-    settled_at     TEXT,
-    grant_id       TEXT
-);
-CREATE INDEX IF NOT EXISTS ix_res_open ON reservations(capability, state, created_at);
-
--- OWNER assertions that a specific commit was reviewed and is safe to restore
--- to. Deliberately NOT inferred from the git remote: after a compromise the
--- most recent commits are the suspect ones, so "restore latest" restores the
--- attack. Recovery targets the last marked commit.
-CREATE TABLE IF NOT EXISTS trusted_commits (
-    sha        TEXT PRIMARY KEY,
-    ref        TEXT NOT NULL,
-    marked_at  TEXT NOT NULL,
-    marked_by  TEXT NOT NULL,
-    note       TEXT,
-    revoked_at TEXT
-);
-CREATE INDEX IF NOT EXISTS ix_trusted_marked ON trusted_commits(marked_at DESC);
-
-CREATE TABLE IF NOT EXISTS system_state (
-    key        TEXT PRIMARY KEY,
-    value      TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    reason     TEXT
-);
-"""
+SCHEMA = (
+    """
+    CREATE TABLE IF NOT EXISTS tokens (
+        token_id    TEXT PRIMARY KEY,
+        token_hash  TEXT NOT NULL UNIQUE,
+        agent_id    TEXT NOT NULL,
+        capability  TEXT NOT NULL,
+        bound_ip    TEXT,
+        issued_at   TEXT NOT NULL,
+        expires_at  TEXT NOT NULL,
+        revoked_at  TEXT,
+        revoked_reason TEXT,
+        account_id TEXT REFERENCES accounts(account_id),
+        execution_id TEXT REFERENCES execution_environments(execution_id)
+    );
+    """,
+    "CREATE INDEX IF NOT EXISTS ix_tokens_execution ON tokens(execution_id);",
+    "CREATE INDEX IF NOT EXISTS ix_tokens_cap ON tokens(capability, revoked_at);",
+    """
+    CREATE TABLE IF NOT EXISTS refresh_credentials (
+        cred_id    TEXT PRIMARY KEY,
+        cred_hash  TEXT NOT NULL UNIQUE,
+        agent_id   TEXT NOT NULL,
+        label      TEXT,
+        issued_at  TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        revoked_at TEXT,
+        revoked_reason TEXT,
+        account_id TEXT REFERENCES accounts(account_id),
+        execution_id TEXT REFERENCES execution_environments(execution_id)
+    );
+    """,
+    "CREATE INDEX IF NOT EXISTS ix_refresh_credentials_execution ON refresh_credentials(execution_id);",
+    """
+    CREATE TABLE IF NOT EXISTS grants (
+        grant_id        TEXT PRIMARY KEY,
+        capability      TEXT NOT NULL,
+        experiment_id   TEXT,
+        request_id      INTEGER,
+        scope           TEXT NOT NULL DEFAULT '{}',
+        max_spend_usd   REAL,
+        max_invocations INTEGER,
+        invocations_used INTEGER NOT NULL DEFAULT 0,
+        created_at      TEXT NOT NULL,
+        expires_at      TEXT,
+        revoked_at      TEXT,
+        created_by      TEXT NOT NULL,
+        account_id TEXT REFERENCES accounts(account_id),
+        parent_grant_id TEXT REFERENCES grants(grant_id),
+        delegatable INTEGER NOT NULL DEFAULT 0 CHECK (delegatable IN (0, 1)),
+        revocable INTEGER NOT NULL DEFAULT 1 CHECK (revocable IN (0, 1))
+    );
+    """,
+    "CREATE INDEX IF NOT EXISTS ix_grants_parent ON grants(parent_grant_id);",
+    "CREATE INDEX IF NOT EXISTS ix_grants_account_capability ON grants(account_id, capability);",
+    "CREATE INDEX IF NOT EXISTS ix_grants_cap ON grants(capability, revoked_at);",
+    """
+    -- Generic metered usage. One row per settled consumption event. Windows are
+    -- computed by summing over a time range, so adding a 7d or lifetime horizon
+    -- later needs no schema change and no backfill.
+    CREATE TABLE IF NOT EXISTS usage_events (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        capability TEXT NOT NULL,
+        meter      TEXT NOT NULL,
+        amount     REAL NOT NULL,
+        ts         TEXT NOT NULL,
+        detail     TEXT,
+        -- Which grant this spend is charged against. NULL for standing
+        -- capabilities, which are governed by the config ceiling alone.
+        grant_id   TEXT
+    );
+    """,
+    "CREATE INDEX IF NOT EXISTS ix_usage_grant ON usage_events(grant_id, meter);",
+    "CREATE INDEX IF NOT EXISTS ix_usage ON usage_events(capability, meter, ts);",
+    """
+    -- Open reservations are counted as spent. This is what closes the
+    -- check-then-use race: N concurrent requests cannot each observe the same
+    -- remaining budget, because each one's reservation is committed before the
+    -- next one reads.
+    CREATE TABLE IF NOT EXISTS reservations (
+        reservation_id TEXT PRIMARY KEY,
+        capability     TEXT NOT NULL,
+        amount_usd     REAL NOT NULL,
+        settled_usd    REAL,
+        state          TEXT NOT NULL,
+        detail         TEXT,
+        created_at     TEXT NOT NULL,
+        settled_at     TEXT,
+        grant_id       TEXT,
+        claimed_at TEXT
+    );
+    """,
+    "CREATE INDEX IF NOT EXISTS ix_res_open ON reservations(capability, state, created_at);",
+    """
+    -- OWNER assertions that a specific commit was reviewed and is safe to restore
+    -- to. Deliberately NOT inferred from the git remote: after a compromise the
+    -- most recent commits are the suspect ones, so "restore latest" restores the
+    -- attack. Recovery targets the last marked commit.
+    CREATE TABLE IF NOT EXISTS trusted_commits (
+        sha        TEXT PRIMARY KEY,
+        ref        TEXT NOT NULL,
+        marked_at  TEXT NOT NULL,
+        marked_by  TEXT NOT NULL,
+        note       TEXT,
+        revoked_at TEXT
+    );
+    """,
+    "CREATE INDEX IF NOT EXISTS ix_trusted_marked ON trusted_commits(marked_at DESC);",
+    """
+    CREATE TABLE IF NOT EXISTS system_state (
+        key        TEXT PRIMARY KEY,
+        value      TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        reason     TEXT
+    );
+    """,
+)
 
 
 def parse_window(window: str) -> int | None:
@@ -339,123 +353,58 @@ def limits_from_config(raw: dict[str, Any]) -> dict[str, Limits]:
     }
 
 
+# Only a newly issued wallet permission authorizes new spending. Historical
+# *_grant_limits rows stay in place and are never converted on startup.
+WALLET_SCHEMA = (
+    """
+    CREATE TABLE IF NOT EXISTS wallet_permissions (
+        grant_id TEXT PRIMARY KEY NOT NULL REFERENCES grants(grant_id),
+        account_id TEXT NOT NULL REFERENCES accounts(account_id),
+        capability TEXT NOT NULL,
+        asset_code TEXT NOT NULL,
+        service_id TEXT,
+        CHECK ((capability = 'balance_transfer' AND service_id IS NULL) OR
+               (capability IN ('balance_purchase', 'balance_metered') AND service_id IS NOT NULL))
+    )
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS wallet_permissions_no_replace
+    BEFORE INSERT ON wallet_permissions
+    WHEN EXISTS (SELECT 1 FROM wallet_permissions WHERE grant_id = NEW.grant_id)
+    BEGIN SELECT RAISE(ABORT, 'wallet permission already exists'); END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS wallet_permissions_new_row
+    BEFORE INSERT ON wallet_permissions
+    WHEN EXISTS (SELECT 1 FROM wallet_permissions WHERE rowid = NEW.rowid)
+    BEGIN SELECT RAISE(ABORT, 'wallet permission already exists'); END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS wallet_permissions_positive
+    AFTER INSERT ON wallet_permissions WHEN NEW.rowid < 1
+    BEGIN SELECT RAISE(ABORT, 'invalid wallet permission row'); END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS wallet_permissions_no_update
+    BEFORE UPDATE ON wallet_permissions
+    BEGIN SELECT RAISE(ABORT, 'immutable wallet permission'); END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS wallet_permissions_no_delete
+    BEFORE DELETE ON wallet_permissions
+    BEGIN SELECT RAISE(ABORT, 'immutable wallet permission'); END
+    """,
+)
+
+
 class AuthStore:
     def __init__(self, db_path, *, limits: dict[str, Limits], config_raw: dict[str, Any]) -> None:
         self.db = connect(db_path)
-        self.db.executescript(SCHEMA)
-        with transaction(self.db) as conn:
-            version = conn.execute("PRAGMA user_version").fetchone()[0]
-
-            if version not in (0, 1, 2, 3, 4, 5, 6, 7):
-                raise RuntimeError(
-                    f"Unsupported auth database schema version: {version}"
-                )
-
-            if version == 0:
-                for statement in SCHEMA_STATEMENTS:
-                    conn.execute(statement)
-                conn.execute("PRAGMA user_version = 1")
-
-            if version < 2:
-                for table in ("tokens", "refresh_credentials"):
-                    conn.execute(
-                        f"ALTER TABLE {table} ADD COLUMN "
-                        "account_id TEXT REFERENCES accounts(account_id)"
-                    )
-                    conn.execute(
-                        f"ALTER TABLE {table} ADD COLUMN "
-                        "execution_id TEXT REFERENCES execution_environments(execution_id)"
-                    )
-                    conn.execute(
-                        f"CREATE INDEX ix_{table}_execution "
-                        f"ON {table}(execution_id)"
-                    )
-
-                conn.execute("PRAGMA user_version = 2")
-
-            if version < 3:
-                conn.execute(
-                    "ALTER TABLE execution_environments "
-                    "ADD COLUMN credentials_blocked INTEGER "
-                    "NOT NULL DEFAULT 0 "
-                    "CHECK (credentials_blocked IN (0, 1))"
-                )
-                conn.execute("PRAGMA user_version = 3")
-
-            if version < 4:
-                conn.execute(
-                    "ALTER TABLE grants ADD COLUMN "
-                    "account_id TEXT REFERENCES accounts(account_id)"
-                )
-                conn.execute(
-                    "CREATE INDEX ix_grants_account_capability "
-                    "ON grants(account_id, capability)"
-                )
-                conn.execute("PRAGMA user_version = 4")
-
-            if version < 5:
-                conn.execute(
-                    "ALTER TABLE grants ADD COLUMN "
-                    "parent_grant_id TEXT REFERENCES grants(grant_id)"
-                )
-                conn.execute(
-                    "ALTER TABLE grants ADD COLUMN "
-                    "delegatable INTEGER NOT NULL DEFAULT 0 "
-                    "CHECK (delegatable IN (0, 1))"
-                )
-                conn.execute(
-                    "ALTER TABLE grants ADD COLUMN "
-                    "revocable INTEGER NOT NULL DEFAULT 1 "
-                    "CHECK (revocable IN (0, 1))"
-                )
-                conn.execute(
-                    "CREATE INDEX ix_grants_parent "
-                    "ON grants(parent_grant_id)"
-                )
-                conn.execute("PRAGMA user_version = 5")
-
-            if version < 6:
-                # Transactional outbox for audit events. Bumping the version
-                # also makes older code, which would mutate without writing
-                # events, refuse to open this database.
-                for statement in OUTBOX_SCHEMA_STATEMENTS:
-                    conn.execute(statement)
-                conn.execute("PRAGMA user_version = 6")
-
-            if version < 7:
-                # Evidence of restrictive changes committed without their
-                # audit event. Bumping the version makes older code, which
-                # knows nothing of gaps, refuse to open this database.
-                for statement in AUDIT_GAP_SCHEMA_STATEMENTS:
-                    conn.execute(statement)
-                conn.execute("PRAGMA user_version = 7")
-
-        with transaction(self.db) as conn:
-            # Internal transfer authorization (opt-in; transfer_authority.py).
-            # Additive and idempotent, so the schema version is unchanged:
-            # the tables stay empty unless transfers are enabled, and code
-            # without transfer verbs can neither create nor claim a row. A
-            # table from before durable reservation denials is rebuilt in
-            # place, rows unchanged (ensure_transfer_schema).
-            ensure_transfer_schema(conn)
-            # Fixed-price purchase authorization (opt-in;
-            # purchase_authority.py). Additive and idempotent, like the
-            # transfer tables; the schema version is unchanged.
-            ensure_purchase_schema(conn)
-            # Metered activity authorization (opt-in; metered_authority.py).
-            # Additive and idempotent, like the purchase tables; the schema
-            # version is unchanged.
-            ensure_metered_schema(conn)
-
-        with transaction(self.db) as conn:
-            columns = {
-                row["name"]
-                for row in conn.execute("PRAGMA table_info(reservations)")
-            }
-            if "claimed_at" not in columns:
-                conn.execute(
-                    "ALTER TABLE reservations ADD COLUMN claimed_at TEXT"
-                )
+        try:
+            self._init_schema()
+        except BaseException:
+            self.db.close()
+            raise
         self.limits = limits
         self.raw = config_raw
         auth_cfg = config_raw.get("auth") or {}
@@ -466,18 +415,44 @@ class AuthStore:
         #: both failed to write. Counted when the fallback runs; in memory
         #: only, so it is lost on restart. See restrictive_audit.
         self.unrecorded_audit_gaps = 0
-        self._ensure_state()
 
-    # -- system state ----------------------------------------------------
-
-    def _ensure_state(self) -> None:
-        row = self.db.execute("SELECT value FROM system_state WHERE key='state'").fetchone()
-        if row is None:
-            with transaction(self.db) as conn:
+    def _init_schema(self) -> None:
+        with transaction(self.db) as conn:
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            if version == 0:
+                if conn.execute("SELECT 1 FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'").fetchone():
+                    raise RuntimeError("unversioned auth database is not empty")
+            elif version == 7:
+                # Earlier builds shared this version number. Never infer missing bindings.
+                for table, fields in (
+                    ("grants", {"account_id", "parent_grant_id", "delegatable", "revocable"}),
+                    ("reservations", {"claimed_at"}),
+                    ("execution_environments", {"credentials_blocked"}),
+                    ("tokens", {"account_id", "execution_id"}),
+                    ("refresh_credentials", {"account_id", "execution_id"}),
+                ):
+                    if not fields <= {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}:
+                        raise RuntimeError("incompatible auth database")
+            else:
+                raise RuntimeError(f"Unsupported auth database schema version: {version}")
+            for statement in (SCHEMA_STATEMENTS + SCHEMA + OUTBOX_SCHEMA_STATEMENTS
+                              + AUDIT_GAP_SCHEMA_STATEMENTS):
+                conn.execute(statement)
+            ensure_transfer_schema(conn)
+            ensure_purchase_schema(conn)
+            ensure_metered_schema(conn)
+            for statement in WALLET_SCHEMA:
+                conn.execute(statement)
+            if version == 0:
+                conn.execute("PRAGMA user_version = 7")
                 conn.execute(
                     "INSERT INTO system_state (key, value, updated_at, reason) VALUES (?,?,?,?)",
                     ("state", STATE_ACTIVE, utc_now(), "initial"),
                 )
+            elif not conn.execute("SELECT 1 FROM system_state WHERE key='state'").fetchone():
+                raise RuntimeError("missing auth system state")
+
+    # -- system state ----------------------------------------------------
 
     def _get_state_row(self, key: str) -> sqlite3.Row | None:
         return self.db.execute("SELECT * FROM system_state WHERE key=?", (key,)).fetchone()
@@ -1073,7 +1048,7 @@ class AuthStore:
             if not actor_account_id or not parent["delegatable"]:
                 raise ValueError("Delegation not permitted")
 
-            if parent["capability"] in EXACT_LIMIT_CAPABILITIES:
+            if parent["capability"] in WALLET_CAPABILITIES:
                 # Delegated transfer, purchase or metered authority is an unsupported grant form:
                 # its exact subunit limit would not carry over. Refused here,
                 # and refused again at reservation if such a row exists.
@@ -1183,13 +1158,7 @@ class AuthStore:
             return revoked
 
     def active_grants(self, capability: str | None = None, *, account_id: str | None = None) -> list[dict[str, Any]]:
-        """Active grants, with REAL remaining capacity computed from usage.
-
-        `max_spend_usd` was previously stored and displayed but never consulted,
-        so a grant could show a $20 cap while spending was governed solely by
-        the config ceiling. The remaining figures below come from the same
-        tables `reserve()` reads, so what the OWNER sees is what is enforced.
-        """
+        """List active grants and remaining capacity, including enforced wallet bindings."""
         now = utc_now()
         clauses = ["revoked_at IS NULL", "(expires_at IS NULL OR expires_at > ?)"]
         params: list[Any] = [now]
@@ -1210,6 +1179,15 @@ class AuthStore:
             if not chain:
                 continue
 
+            binding = {}
+            if r["capability"] in WALLET_CAPABILITIES:
+                scope = self._wallet_scope(self.db, r, r["capability"])
+                if scope is None:
+                    continue
+                binding["asset_code"] = scope["asset_code"]
+                if scope["service_id"] is not None:
+                    binding["service_id"] = scope["service_id"]
+
             spent = self.grant_spend(self.db, r["grant_id"])
 
             spend_limits = [
@@ -1226,6 +1204,7 @@ class AuthStore:
             ]
             out.append(
                 {
+                    **binding,
                     "grant_id": r["grant_id"],
                     "account_id": r["account_id"],
                     "capability": r["capability"],
@@ -1342,10 +1321,10 @@ class AuthStore:
         is drained.
 
         Transfer and purchase grants are never selected here (see
-        EXACT_LIMIT_CAPABILITIES); `reserve` refuses them first, and this is
+        WALLET_CAPABILITIES); `reserve` refuses them first, and this is
         the second guard.
         """
-        if capability in EXACT_LIMIT_CAPABILITIES:
+        if capability in WALLET_CAPABILITIES:
             return None, "unsupported_grant"
         now = utc_now()
         rows = conn.execute(
@@ -1416,72 +1395,135 @@ class AuthStore:
     # -- internal transfers (opt-in; see transfer_authority.py) -------------
     #
     # Only reachable through AuthService when `balance.account_transfers` is
-    # enabled, and then only from the Balance uid. Amounts and limits are
+    # enabled, and then only from the Balance uid. Intent amounts are
     # exact integers of asset subunits; the legacy REAL USD columns are never
     # read as monetary limits.
+
+    def _create_wallet_grant(
+        self, capability: str, *, account_id: str, asset_code: str,
+        service_id: str | None,
+        max_invocations: int | None, expires_in_days: int | None,
+        created_by: str, audit: AuditHook | None,
+    ) -> dict[str, Any]:
+        """Authorize one account for a specific operation, asset and optional service."""
+        if not isinstance(account_id, str) or not account_id:
+            raise InvalidAuthorityInput("account_id is required")
+        if not isinstance(asset_code, str) or not ASSET_RE.fullmatch(asset_code):
+            raise InvalidAuthorityInput("asset_code is malformed")
+        if capability == BALANCE_TRANSFER_CAPABILITY:
+            if service_id is not None:
+                raise InvalidAuthorityInput("unexpected service")
+        elif not isinstance(service_id, str) or not SERVICE_ID_RE.fullmatch(service_id):
+            raise InvalidAuthorityInput("service_id is malformed")
+        max_invocations = check_count(max_invocations, name="max_invocations", optional=True)
+        grant_id = f"grant_{secrets.token_hex(6)}"
+        now = datetime.now(timezone.utc)
+        expires = expiry_after_days(now, expires_in_days)
+        with transaction(self.db) as conn:
+            if conn.execute("SELECT 1 FROM accounts WHERE account_id=?", (account_id,)).fetchone() is None:
+                raise InvalidAuthorityInput("Unknown account")
+            conn.execute(
+                "INSERT INTO grants (grant_id, capability, scope, max_spend_usd, "
+                "max_invocations, created_at, expires_at, created_by, account_id, "
+                "delegatable, revocable) VALUES (?,?,'{}',NULL,?,?,?,?,?,0,1)",
+                (grant_id, capability, max_invocations, now.isoformat(), expires, created_by, account_id),
+            )
+            conn.execute(
+                "INSERT INTO wallet_permissions (grant_id, account_id, capability, asset_code, service_id) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (grant_id, account_id, capability, asset_code, service_id),
+            )
+            result = {"grant_id": grant_id, "account_id": account_id,
+                      "capability": capability, "expires_at": expires}
+            if audit is not None:
+                audit(conn, dict(result))
+        return result
+
+    @staticmethod
+    def _wallet_scope(conn, grant, capability):
+        if (grant["capability"] != capability or grant["parent_grant_id"] is not None
+                or grant["delegatable"] or grant["max_spend_usd"] is not None):
+            return None
+        try:
+            if json.loads(grant["scope"]) != {}:
+                return None
+        except (ValueError, TypeError):
+            return None
+        return conn.execute(
+            "SELECT asset_code, service_id FROM wallet_permissions "
+            "WHERE grant_id=? AND account_id=? AND capability=?",
+            (grant["grant_id"], grant["account_id"], capability),
+        ).fetchone()
+
+    @staticmethod
+    def _wallet_matches(scope, intent, capability):
+        return (scope["asset_code"] == intent["asset_code"] and
+                (capability == BALANCE_TRANSFER_CAPABILITY or scope["service_id"] == intent["service_id"]))
+
+    def _select_wallet_grant(self, conn, intent, capability):
+        rows = conn.execute(
+            "SELECT * FROM grants WHERE capability=? AND account_id=? "
+            "AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?) "
+            "ORDER BY (expires_at IS NULL), expires_at ASC, created_at ASC",
+            (capability, intent["account_id"], utc_now()),
+        )
+        unsupported = exhausted = False
+        for grant in rows:
+            scope = self._wallet_scope(conn, grant, capability)
+            if scope is None:
+                unsupported = True
+                continue
+            if not self._wallet_matches(scope, intent, capability):
+                continue
+            if grant["max_invocations"] is not None and grant["invocations_used"] >= grant["max_invocations"]:
+                exhausted = True
+                continue
+            return grant["grant_id"], None
+        if exhausted:
+            return None, "grant_exhausted"
+        if unsupported:
+            return None, "unsupported_grant"
+        return None, "no_active_grant"
+
+    def _wallet_active(self, conn, row, capability):
+        grant = conn.execute(
+            "SELECT * FROM grants WHERE grant_id=? AND account_id=? "
+            "AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)",
+            (row["grant_id"], row["account_id"], utc_now()),
+        ).fetchone()
+        if grant is None:
+            return False
+        scope = self._wallet_scope(conn, grant, capability)
+        return scope is not None and self._wallet_matches(scope, row, capability)
+
+    def _wallet_limits(self, grant_id, capability):
+        grant = self.db.execute("SELECT * FROM grants WHERE grant_id=?", (grant_id,)).fetchone()
+        if grant is None:
+            return None
+        scope = self._wallet_scope(self.db, grant, capability)
+        if scope is None:
+            return None
+        result = {"grant_id": grant_id, "asset_code": scope["asset_code"],
+                  "max_invocations": grant["max_invocations"], "invocations_used": grant["invocations_used"]}
+        if capability != BALANCE_TRANSFER_CAPABILITY:
+            result["service_id"] = scope["service_id"]
+        return result
 
     def create_transfer_grant(
         self,
         *,
         account_id: str,
         asset_code: str,
-        max_total_subunits: int,
         max_invocations: int | None = None,
         expires_in_days: int | None = None,
         created_by: str = "OWNER",
         audit: AuditHook | None = None,
     ) -> dict[str, Any]:
-        """Owner-created `balance_transfer` grant for one account and asset.
-
-        `max_total_subunits` is required: the most this grant may ever
-        authorize in total (reserved, claimed and completed transfers count;
-        denied and cancelled ones do not). Never delegatable, no USD ceiling,
-        no scope. Invalid input raises InvalidAuthorityInput before anything
-        is written.
-        """
-        if not isinstance(account_id, str) or not account_id:
-            raise InvalidAuthorityInput("account_id is required")
-        if not isinstance(asset_code, str) or not ASSET_RE.fullmatch(asset_code):
-            raise InvalidAuthorityInput("asset_code is malformed")
-        if (
-            type(max_total_subunits) is not int
-            or not 0 < max_total_subunits <= TRANSFER_LIMIT_MAX
-        ):
-            raise InvalidAuthorityInput(
-                "max_total_subunits must be a positive integer number of subunits"
-            )
-        max_invocations = check_count(max_invocations, name="max_invocations", optional=True)
-        grant_id = f"grant_{secrets.token_hex(6)}"
-        now = datetime.now(timezone.utc)
-        expires = expiry_after_days(now, expires_in_days)
-        with transaction(self.db) as conn:
-            if conn.execute(
-                "SELECT 1 FROM accounts WHERE account_id=?", (account_id,)
-            ).fetchone() is None:
-                raise InvalidAuthorityInput("Unknown account")
-            conn.execute(
-                "INSERT INTO grants (grant_id, capability, scope, max_spend_usd, "
-                "max_invocations, created_at, expires_at, created_by, account_id, "
-                "delegatable, revocable) VALUES (?,?,'{}',NULL,?,?,?,?,?,0,1)",
-                (
-                    grant_id, BALANCE_TRANSFER_CAPABILITY, max_invocations,
-                    now.isoformat(), expires, created_by, account_id,
-                ),
-            )
-            conn.execute(
-                "INSERT INTO transfer_grant_limits (grant_id, asset_code, "
-                "max_total_subunits, created_at) VALUES (?,?,?,?)",
-                (grant_id, asset_code, max_total_subunits, now.isoformat()),
-            )
-            result = {
-                "grant_id": grant_id,
-                "account_id": account_id,
-                "capability": BALANCE_TRANSFER_CAPABILITY,
-                "expires_at": expires,
-            }
-            if audit is not None:
-                audit(conn, dict(result))
-        return result
+        return self._create_wallet_grant(
+            BALANCE_TRANSFER_CAPABILITY, account_id=account_id, asset_code=asset_code,
+            service_id=None, max_invocations=max_invocations,
+            expires_in_days=expires_in_days, created_by=created_by, audit=audit,
+        )
 
     @staticmethod
     def _transfer_row(conn: sqlite3.Connection, intent: dict[str, Any]) -> sqlite3.Row | None:
@@ -1494,6 +1536,8 @@ class AuthStore:
     def _transfer_view(row: sqlite3.Row) -> dict[str, Any]:
         return {
             "outcome": row["state"],
+            "reservation_ref": reservation_reference(
+                "transfer", row["intent_digest"], row["reservation_id"], row["state"]),
             "reservation_id": row["reservation_id"],
             "grant_id": row["grant_id"],
             "reason": row["reason"],
@@ -1523,93 +1567,6 @@ class AuthStore:
             "state": row["state"],
             "reason": row["reason"],
         }
-
-    @staticmethod
-    def _transfer_grant_limit(
-        conn: sqlite3.Connection, grant: sqlite3.Row
-    ) -> sqlite3.Row | None:
-        """The exact limit of a SUPPORTED transfer grant, else None.
-
-        Supported means: created by create_transfer_grant (an exact subunit
-        limit row exists), not delegated and not delegatable, no legacy USD
-        ceiling, empty scope. Any other form is refused, never used with
-        some of its limits ignored.
-        """
-        if grant["capability"] != BALANCE_TRANSFER_CAPABILITY:
-            return None
-        if grant["parent_grant_id"] is not None or grant["delegatable"]:
-            return None
-        if grant["max_spend_usd"] is not None:
-            return None
-        try:
-            if json.loads(grant["scope"] or "{}") != {}:
-                return None
-        except ValueError:
-            return None
-        return conn.execute(
-            "SELECT * FROM transfer_grant_limits WHERE grant_id=?", (grant["grant_id"],)
-        ).fetchone()
-
-    @staticmethod
-    def _transfer_committed(conn: sqlite3.Connection, grant_id: str) -> int:
-        """Exact subunits authorized under a grant and not released. Summed
-        in Python: SQLite would turn an overflowing SUM into a REAL."""
-        placeholders = ",".join("?" for _ in COMMITTED_STATES)
-        total = 0
-        for row in conn.execute(
-            "SELECT amount FROM transfer_authorizations "
-            f"WHERE grant_id=? AND state IN ({placeholders})",
-            (grant_id, *COMMITTED_STATES),
-        ):
-            total += row["amount"]
-        return total
-
-    def _select_transfer_grant(
-        self, conn: sqlite3.Connection, intent: dict[str, Any]
-    ) -> tuple[str | None, str | None]:
-        rows = conn.execute(
-            "SELECT * FROM grants WHERE capability=? AND account_id=? "
-            "AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?) "
-            "ORDER BY (expires_at IS NULL), expires_at ASC, created_at ASC",
-            (BALANCE_TRANSFER_CAPABILITY, intent["account_id"], utc_now()),
-        ).fetchall()
-        unsupported = exhausted = False
-        for grant in rows:
-            limit = self._transfer_grant_limit(conn, grant)
-            if limit is None:
-                unsupported = True
-                continue
-            if limit["asset_code"] != intent["asset_code"]:
-                continue
-            if (
-                grant["max_invocations"] is not None
-                and grant["invocations_used"] >= grant["max_invocations"]
-            ):
-                exhausted = True
-                continue
-            committed = self._transfer_committed(conn, grant["grant_id"])
-            if committed + intent["amount"] > limit["max_total_subunits"]:
-                exhausted = True
-                continue
-            return grant["grant_id"], None
-        if exhausted:
-            return None, "grant_exhausted"
-        if unsupported:
-            return None, "unsupported_grant"
-        return None, "no_active_grant"
-
-    def _transfer_grant_active(self, conn: sqlite3.Connection, row: sqlite3.Row) -> bool:
-        grant = conn.execute(
-            "SELECT * FROM grants WHERE grant_id=?", (row["grant_id"],)
-        ).fetchone()
-        if grant is None or grant["revoked_at"] is not None:
-            return False
-        if grant["expires_at"] is not None and grant["expires_at"] <= utc_now():
-            return False
-        if grant["account_id"] != row["account_id"]:
-            return False
-        limit = self._transfer_grant_limit(conn, grant)
-        return limit is not None and limit["asset_code"] == row["asset_code"]
 
     @staticmethod
     def _transfer_token_ok(
@@ -1649,7 +1606,7 @@ class AuthStore:
         replay grants nothing new); a different intent under the same id is a
         `conflict`. A new reservation needs, in one write transaction: system
         not frozen, the token valid for exactly this account and execution,
-        and a supported grant for the asset with room for the exact amount.
+        and a supported grant for the asset with an available invocation.
 
         A refusal is recorded too, as a `denied` row bound to the intent
         (no grant, no invocation, nothing counted). It is the final answer
@@ -1676,7 +1633,7 @@ class AuthStore:
             ):
                 denial = "invalid_credential"
             else:
-                grant_id, denial = self._select_transfer_grant(conn, intent)
+                grant_id, denial = self._select_wallet_grant(conn, intent, BALANCE_TRANSFER_CAPABILITY)
             if denial is not None:
                 now = utc_now()
                 conn.execute(
@@ -1757,7 +1714,7 @@ class AuthStore:
                 conn, row["token_id"], row["account_id"], row["execution_id"],
             ):
                 reason = "invalid_credential"
-            elif not self._transfer_grant_active(conn, row):
+            elif not self._wallet_active(conn, row, BALANCE_TRANSFER_CAPABILITY):
                 reason = "grant_inactive"
 
             now = utc_now()
@@ -1836,8 +1793,8 @@ class AuthStore:
     ) -> dict[str, Any]:
         """Record Balance's capture operation for a CLAIMED transfer.
 
-        Bookkeeping only: authority was final at the claim, and the amount
-        keeps counting against the grant either way. Idempotent for the same
+        Bookkeeping only: authority was final at the claim, and the invocation
+        was consumed at reservation. Idempotent for the same
         operation id; another operation id is a `conflict`.
         """
         intent = normalize_intent(intent)
@@ -1865,29 +1822,13 @@ class AuthStore:
             return self._transfer_view(row)
 
     def transfer_limits(self, grant_id: str) -> dict[str, Any] | None:
-        """Exact limit and use of a transfer grant (owner tooling, tests)."""
-        grant = self.db.execute("SELECT * FROM grants WHERE grant_id=?", (grant_id,)).fetchone()
-        if grant is None:
-            return None
-        limit = self._transfer_grant_limit(self.db, grant)
-        if limit is None:
-            return None
-        committed = self._transfer_committed(self.db, grant_id)
-        return {
-            "grant_id": grant_id,
-            "asset_code": limit["asset_code"],
-            "max_total_subunits": limit["max_total_subunits"],
-            "committed_subunits": committed,
-            "remaining_subunits": max(0, limit["max_total_subunits"] - committed),
-            "max_invocations": grant["max_invocations"],
-            "invocations_used": grant["invocations_used"],
-        }
+        return self._wallet_limits(grant_id, BALANCE_TRANSFER_CAPABILITY)
 
     # -- fixed-price purchases (opt-in; see purchase_authority.py) ----------
     #
     # Only reachable through AuthService when `balance.account_purchases` is
     # enabled, and then only from the Balance uid. Separate from transfers:
-    # own capability, grants, limits, rows and audit events.
+    # own capability, grants, rows and audit events.
 
     def create_purchase_grant(
         self,
@@ -1895,66 +1836,16 @@ class AuthStore:
         account_id: str,
         asset_code: str,
         service_id: str,
-        max_total_subunits: int,
         max_invocations: int | None = None,
         expires_in_days: int | None = None,
         created_by: str = "OWNER",
         audit: AuditHook | None = None,
     ) -> dict[str, Any]:
-        """Owner-created `balance_purchase` grant for one account, one asset
-        and one service.
-
-        `max_total_subunits` is required: the most this grant may ever have
-        committed (reserved, claimed and charged purchases count; released,
-        cancelled and denied ones do not). Never delegatable, no USD
-        ceiling, no scope. Invalid input raises InvalidAuthorityInput before
-        anything is written.
-        """
-        if not isinstance(account_id, str) or not account_id:
-            raise InvalidAuthorityInput("account_id is required")
-        if not isinstance(asset_code, str) or not ASSET_RE.fullmatch(asset_code):
-            raise InvalidAuthorityInput("asset_code is malformed")
-        if not isinstance(service_id, str) or not SERVICE_ID_RE.fullmatch(service_id):
-            raise InvalidAuthorityInput("service_id is malformed")
-        if (
-            type(max_total_subunits) is not int
-            or not 0 < max_total_subunits <= TRANSFER_LIMIT_MAX
-        ):
-            raise InvalidAuthorityInput(
-                "max_total_subunits must be a positive integer number of subunits"
-            )
-        max_invocations = check_count(max_invocations, name="max_invocations", optional=True)
-        grant_id = f"grant_{secrets.token_hex(6)}"
-        now = datetime.now(timezone.utc)
-        expires = expiry_after_days(now, expires_in_days)
-        with transaction(self.db) as conn:
-            if conn.execute(
-                "SELECT 1 FROM accounts WHERE account_id=?", (account_id,)
-            ).fetchone() is None:
-                raise InvalidAuthorityInput("Unknown account")
-            conn.execute(
-                "INSERT INTO grants (grant_id, capability, scope, max_spend_usd, "
-                "max_invocations, created_at, expires_at, created_by, account_id, "
-                "delegatable, revocable) VALUES (?,?,'{}',NULL,?,?,?,?,?,0,1)",
-                (
-                    grant_id, BALANCE_PURCHASE_CAPABILITY, max_invocations,
-                    now.isoformat(), expires, created_by, account_id,
-                ),
-            )
-            conn.execute(
-                "INSERT INTO purchase_grant_limits (grant_id, asset_code, service_id, "
-                "max_total_subunits, created_at) VALUES (?,?,?,?,?)",
-                (grant_id, asset_code, service_id, max_total_subunits, now.isoformat()),
-            )
-            result = {
-                "grant_id": grant_id,
-                "account_id": account_id,
-                "capability": BALANCE_PURCHASE_CAPABILITY,
-                "expires_at": expires,
-            }
-            if audit is not None:
-                audit(conn, dict(result))
-        return result
+        return self._create_wallet_grant(
+            BALANCE_PURCHASE_CAPABILITY, account_id=account_id, asset_code=asset_code,
+            service_id=service_id, max_invocations=max_invocations,
+            expires_in_days=expires_in_days, created_by=created_by, audit=audit,
+        )
 
     @staticmethod
     def _purchase_row(conn: sqlite3.Connection, intent: dict[str, Any]) -> sqlite3.Row | None:
@@ -1967,6 +1858,8 @@ class AuthStore:
     def _purchase_view(row: sqlite3.Row) -> dict[str, Any]:
         return {
             "outcome": row["state"],
+            "reservation_ref": reservation_reference(
+                "purchase", row["intent_digest"], row["reservation_id"], row["state"]),
             "reservation_id": row["reservation_id"],
             "grant_id": row["grant_id"],
             "reason": row["reason"],
@@ -1988,95 +1881,6 @@ class AuthStore:
             "state": row["state"],
             "reason": row["reason"],
         }
-
-    @staticmethod
-    def _purchase_grant_limit(
-        conn: sqlite3.Connection, grant: sqlite3.Row
-    ) -> sqlite3.Row | None:
-        """The exact limit of a SUPPORTED purchase grant, else None.
-
-        Supported means: created by create_purchase_grant (an exact subunit
-        limit row for one asset and one service exists), not delegated and
-        not delegatable, no legacy USD ceiling, empty scope. Any other form
-        is refused, never used with some of its limits ignored."""
-        if grant["capability"] != BALANCE_PURCHASE_CAPABILITY:
-            return None
-        if grant["parent_grant_id"] is not None or grant["delegatable"]:
-            return None
-        if grant["max_spend_usd"] is not None:
-            return None
-        try:
-            if json.loads(grant["scope"] or "{}") != {}:
-                return None
-        except ValueError:
-            return None
-        return conn.execute(
-            "SELECT * FROM purchase_grant_limits WHERE grant_id=?", (grant["grant_id"],)
-        ).fetchone()
-
-    @staticmethod
-    def _purchase_committed(conn: sqlite3.Connection, grant_id: str) -> int:
-        """Exact subunits committed under a grant (summed in Python)."""
-        placeholders = ",".join("?" for _ in PURCHASE_COMMITTED_STATES)
-        total = 0
-        for row in conn.execute(
-            "SELECT amount FROM purchase_authorizations "
-            f"WHERE grant_id=? AND state IN ({placeholders})",
-            (grant_id, *PURCHASE_COMMITTED_STATES),
-        ):
-            total += row["amount"]
-        return total
-
-    def _select_purchase_grant(
-        self, conn: sqlite3.Connection, intent: dict[str, Any]
-    ) -> tuple[str | None, str | None]:
-        rows = conn.execute(
-            "SELECT * FROM grants WHERE capability=? AND account_id=? "
-            "AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?) "
-            "ORDER BY (expires_at IS NULL), expires_at ASC, created_at ASC",
-            (BALANCE_PURCHASE_CAPABILITY, intent["account_id"], utc_now()),
-        ).fetchall()
-        unsupported = exhausted = False
-        for grant in rows:
-            limit = self._purchase_grant_limit(conn, grant)
-            if limit is None:
-                unsupported = True
-                continue
-            if (limit["asset_code"], limit["service_id"]) != (
-                intent["asset_code"], intent["service_id"],
-            ):
-                continue
-            if (
-                grant["max_invocations"] is not None
-                and grant["invocations_used"] >= grant["max_invocations"]
-            ):
-                exhausted = True
-                continue
-            committed = self._purchase_committed(conn, grant["grant_id"])
-            if committed + intent["amount"] > limit["max_total_subunits"]:
-                exhausted = True
-                continue
-            return grant["grant_id"], None
-        if exhausted:
-            return None, "grant_exhausted"
-        if unsupported:
-            return None, "unsupported_grant"
-        return None, "no_active_grant"
-
-    def _purchase_grant_active(self, conn: sqlite3.Connection, row: sqlite3.Row) -> bool:
-        grant = conn.execute(
-            "SELECT * FROM grants WHERE grant_id=?", (row["grant_id"],)
-        ).fetchone()
-        if grant is None or grant["revoked_at"] is not None:
-            return False
-        if grant["expires_at"] is not None and grant["expires_at"] <= utc_now():
-            return False
-        if grant["account_id"] != row["account_id"]:
-            return False
-        limit = self._purchase_grant_limit(conn, grant)
-        return limit is not None and (limit["asset_code"], limit["service_id"]) == (
-            row["asset_code"], row["service_id"],
-        )
 
     def _insert_purchase_row(
         self, conn: sqlite3.Connection, intent: dict[str, Any], digest: str, *,
@@ -2111,7 +1915,7 @@ class AuthStore:
         `conflict`. A new reservation needs, in one write transaction: not
         frozen, the token a valid `balance_purchase` token of exactly this
         account and execution, and a supported grant for this asset and
-        service with room for the exact price. A refusal is recorded as a
+        service with an available invocation. A refusal is recorded as a
         `denied` row (no grant, nothing consumed): the final answer for this
         intent, as for transfers."""
         intent = normalize_purchase_intent(intent)
@@ -2133,7 +1937,7 @@ class AuthStore:
             ):
                 denial = "invalid_credential"
             else:
-                grant_id, denial = self._select_purchase_grant(conn, intent)
+                grant_id, denial = self._select_wallet_grant(conn, intent, BALANCE_PURCHASE_CAPABILITY)
             if denial is not None:
                 row = self._insert_purchase_row(
                     conn, intent, digest, token_id=token_id, grant_id=None,
@@ -2187,7 +1991,7 @@ class AuthStore:
                 capability=BALANCE_PURCHASE_CAPABILITY,
             ):
                 reason = "invalid_credential"
-            elif not self._purchase_grant_active(conn, row):
+            elif not self._wallet_active(conn, row, BALANCE_PURCHASE_CAPABILITY):
                 reason = "grant_inactive"
             now = utc_now()
             if reason is not None:
@@ -2248,8 +2052,8 @@ class AuthStore:
     def purchase_complete(
         self, *, intent: Any, operation_id: Any, audit: AuditHook | None = None,
     ) -> dict[str, Any]:
-        """Record Balance's capture for a CLAIMED purchase (charged). The
-        price keeps counting against the grant. Idempotent for the same
+        """Record Balance's capture for a CLAIMED purchase (charged).
+        Idempotent for the same
         operation id; another operation id, or a released purchase, is a
         `conflict`."""
         intent = normalize_purchase_intent(intent)
@@ -2284,8 +2088,7 @@ class AuthStore:
     ) -> dict[str, Any]:
         """Release a CLAIMED purchase whose fulfillment the service durably
         confirmed as not done (failed, unsupported, no result). Balance has
-        voided the hold (`operation_id` is that void); the price stops
-        counting against the grant. The invocation stays consumed.
+        voided the hold (`operation_id` is that void). The invocation stays consumed.
 
         Idempotent; a completed (charged) purchase is a `conflict`: a charge
         is never turned into a release. Unknown or ambiguous fulfillment is
@@ -2320,30 +2123,13 @@ class AuthStore:
             return self._purchase_view(row)
 
     def purchase_limits(self, grant_id: str) -> dict[str, Any] | None:
-        """Exact limit and use of a purchase grant (owner tooling, tests)."""
-        grant = self.db.execute("SELECT * FROM grants WHERE grant_id=?", (grant_id,)).fetchone()
-        if grant is None:
-            return None
-        limit = self._purchase_grant_limit(self.db, grant)
-        if limit is None:
-            return None
-        committed = self._purchase_committed(self.db, grant_id)
-        return {
-            "grant_id": grant_id,
-            "asset_code": limit["asset_code"],
-            "service_id": limit["service_id"],
-            "max_total_subunits": limit["max_total_subunits"],
-            "committed_subunits": committed,
-            "remaining_subunits": max(0, limit["max_total_subunits"] - committed),
-            "max_invocations": grant["max_invocations"],
-            "invocations_used": grant["invocations_used"],
-        }
+        return self._wallet_limits(grant_id, BALANCE_PURCHASE_CAPABILITY)
 
     # -- metered activity (opt-in; see metered_authority.py) ---------------
     #
     # Only reachable through AuthService when `balance.account_metered` is
     # enabled, and then only from the Balance uid. Separate from transfers
-    # and purchases: own capability, grants, limits, rows and audit events.
+    # and purchases: own capability, grants, rows and audit events.
 
     def create_metered_grant(
         self,
@@ -2351,65 +2137,16 @@ class AuthStore:
         account_id: str,
         asset_code: str,
         service_id: str,
-        max_total_subunits: int,
         max_invocations: int | None = None,
         expires_in_days: int | None = None,
         created_by: str = "OWNER",
         audit: AuditHook | None = None,
     ) -> dict[str, Any]:
-        """Owner-created `balance_metered` grant for one account, one asset
-        and one service.
-
-        `max_total_subunits` is required: the lifetime most this grant may
-        ever have committed (open activities count their authorized maximum,
-        settled ones the amount actually charged). Never delegatable, no USD
-        ceiling, no scope. Invalid input raises InvalidAuthorityInput before
-        anything is written."""
-        if not isinstance(account_id, str) or not account_id:
-            raise InvalidAuthorityInput("account_id is required")
-        if not isinstance(asset_code, str) or not ASSET_RE.fullmatch(asset_code):
-            raise InvalidAuthorityInput("asset_code is malformed")
-        if not isinstance(service_id, str) or not SERVICE_ID_RE.fullmatch(service_id):
-            raise InvalidAuthorityInput("service_id is malformed")
-        if (
-            type(max_total_subunits) is not int
-            or not 0 < max_total_subunits <= TRANSFER_LIMIT_MAX
-        ):
-            raise InvalidAuthorityInput(
-                "max_total_subunits must be a positive integer number of subunits"
-            )
-        max_invocations = check_count(max_invocations, name="max_invocations", optional=True)
-        grant_id = f"grant_{secrets.token_hex(6)}"
-        now = datetime.now(timezone.utc)
-        expires = expiry_after_days(now, expires_in_days)
-        with transaction(self.db) as conn:
-            if conn.execute(
-                "SELECT 1 FROM accounts WHERE account_id=?", (account_id,)
-            ).fetchone() is None:
-                raise InvalidAuthorityInput("Unknown account")
-            conn.execute(
-                "INSERT INTO grants (grant_id, capability, scope, max_spend_usd, "
-                "max_invocations, created_at, expires_at, created_by, account_id, "
-                "delegatable, revocable) VALUES (?,?,'{}',NULL,?,?,?,?,?,0,1)",
-                (
-                    grant_id, BALANCE_METERED_CAPABILITY, max_invocations,
-                    now.isoformat(), expires, created_by, account_id,
-                ),
-            )
-            conn.execute(
-                "INSERT INTO metered_grant_limits (grant_id, asset_code, service_id, "
-                "max_total_subunits, created_at) VALUES (?,?,?,?,?)",
-                (grant_id, asset_code, service_id, max_total_subunits, now.isoformat()),
-            )
-            result = {
-                "grant_id": grant_id,
-                "account_id": account_id,
-                "capability": BALANCE_METERED_CAPABILITY,
-                "expires_at": expires,
-            }
-            if audit is not None:
-                audit(conn, dict(result))
-        return result
+        return self._create_wallet_grant(
+            BALANCE_METERED_CAPABILITY, account_id=account_id, asset_code=asset_code,
+            service_id=service_id, max_invocations=max_invocations,
+            expires_in_days=expires_in_days, created_by=created_by, audit=audit,
+        )
 
     @staticmethod
     def _metered_row(conn: sqlite3.Connection, intent: dict[str, Any]) -> sqlite3.Row | None:
@@ -2422,6 +2159,8 @@ class AuthStore:
     def _metered_view(row: sqlite3.Row) -> dict[str, Any]:
         return {
             "outcome": row["state"],
+            "reservation_ref": reservation_reference(
+                "metered", row["intent_digest"], row["reservation_id"], row["state"]),
             "reservation_id": row["reservation_id"],
             "grant_id": row["grant_id"],
             "reason": row["reason"],
@@ -2452,100 +2191,6 @@ class AuthStore:
             "state": row["state"],
             "reason": row["reason"],
         }
-
-    @staticmethod
-    def _metered_grant_limit(
-        conn: sqlite3.Connection, grant: sqlite3.Row
-    ) -> sqlite3.Row | None:
-        """The exact limit of a SUPPORTED metered grant, else None: created by
-        create_metered_grant, not delegated or delegatable, no legacy USD
-        ceiling, empty scope. Any other form is refused, never used with
-        some of its limits ignored."""
-        if grant["capability"] != BALANCE_METERED_CAPABILITY:
-            return None
-        if grant["parent_grant_id"] is not None or grant["delegatable"]:
-            return None
-        if grant["max_spend_usd"] is not None:
-            return None
-        try:
-            if json.loads(grant["scope"] or "{}") != {}:
-                return None
-        except ValueError:
-            return None
-        return conn.execute(
-            "SELECT * FROM metered_grant_limits WHERE grant_id=?", (grant["grant_id"],)
-        ).fetchone()
-
-    @staticmethod
-    def _metered_committed(conn: sqlite3.Connection, grant_id: str) -> int:
-        """Exact subunits committed under a grant (summed in Python): the
-        maximum of every open activity plus the charge of every settled one."""
-        placeholders = ",".join("?" for _ in METERED_OPEN_STATES)
-        total = 0
-        for row in conn.execute(
-            "SELECT max_amount FROM metered_authorizations "
-            f"WHERE grant_id=? AND state IN ({placeholders})",
-            (grant_id, *METERED_OPEN_STATES),
-        ):
-            total += row["max_amount"]
-        for row in conn.execute(
-            "SELECT charged_amount FROM metered_authorizations "
-            "WHERE grant_id=? AND state='settled'",
-            (grant_id,),
-        ):
-            total += row["charged_amount"]
-        return total
-
-    def _select_metered_grant(
-        self, conn: sqlite3.Connection, intent: dict[str, Any]
-    ) -> tuple[str | None, str | None]:
-        rows = conn.execute(
-            "SELECT * FROM grants WHERE capability=? AND account_id=? "
-            "AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?) "
-            "ORDER BY (expires_at IS NULL), expires_at ASC, created_at ASC",
-            (BALANCE_METERED_CAPABILITY, intent["account_id"], utc_now()),
-        ).fetchall()
-        unsupported = exhausted = False
-        for grant in rows:
-            limit = self._metered_grant_limit(conn, grant)
-            if limit is None:
-                unsupported = True
-                continue
-            if (limit["asset_code"], limit["service_id"]) != (
-                intent["asset_code"], intent["service_id"],
-            ):
-                continue
-            if (
-                grant["max_invocations"] is not None
-                and grant["invocations_used"] >= grant["max_invocations"]
-            ):
-                exhausted = True
-                continue
-            committed = self._metered_committed(conn, grant["grant_id"])
-            if committed + intent["max_amount"] > limit["max_total_subunits"]:
-                exhausted = True
-                continue
-            return grant["grant_id"], None
-        if exhausted:
-            return None, "grant_exhausted"
-        if unsupported:
-            return None, "unsupported_grant"
-        return None, "no_active_grant"
-
-    def _metered_grant_active(self, conn: sqlite3.Connection, row: sqlite3.Row) -> bool:
-        grant = conn.execute(
-            "SELECT * FROM grants WHERE grant_id=?", (row["grant_id"],)
-        ).fetchone()
-        if grant is None or grant["revoked_at"] is not None:
-            return False
-        if grant["expires_at"] is not None and grant["expires_at"] <= utc_now():
-            return False
-        if grant["account_id"] != row["account_id"]:
-            return False
-        limit = self._metered_grant_limit(conn, grant)
-        return limit is not None and (limit["asset_code"], limit["service_id"]) == (
-            row["asset_code"], row["service_id"],
-        )
 
     def _insert_metered_row(
         self, conn: sqlite3.Connection, intent: dict[str, Any], digest: str, *,
@@ -2581,7 +2226,7 @@ class AuthStore:
         `conflict`. A new reservation needs, in one write transaction: not
         frozen, the token a valid `balance_metered` token of exactly this
         account and execution, and a supported grant for this asset and
-        service with room for the maximum. A refusal is recorded as a
+        service with an available invocation. A refusal is recorded as a
         `denied` row (no grant, nothing consumed): the final answer for this
         intent."""
         intent = normalize_metered_intent(intent)
@@ -2603,7 +2248,7 @@ class AuthStore:
             ):
                 denial = "invalid_credential"
             else:
-                grant_id, denial = self._select_metered_grant(conn, intent)
+                grant_id, denial = self._select_wallet_grant(conn, intent, BALANCE_METERED_CAPABILITY)
             if denial is not None:
                 row = self._insert_metered_row(
                     conn, intent, digest, token_id=token_id, grant_id=None,
@@ -2657,7 +2302,7 @@ class AuthStore:
                 capability=BALANCE_METERED_CAPABILITY,
             ):
                 reason = "invalid_credential"
-            elif not self._metered_grant_active(conn, row):
+            elif not self._wallet_active(conn, row, BALANCE_METERED_CAPABILITY):
                 reason = "grant_inactive"
             now = utc_now()
             if reason is not None:
@@ -2721,9 +2366,8 @@ class AuthStore:
     ) -> dict[str, Any]:
         """Record Balance's settlement of a CLAIMED activity: the capture (a
         positive charge) or void (zero) operation and the exact amount
-        charged, 0 .. max_amount. From then on only the charge counts
-        against the grant; the unused remainder is released. The invocation
-        stays consumed.
+        charged, 0 .. max_amount. Balance releases unused funds.
+        The invocation stays consumed.
 
         Bookkeeping: the funds were decided by Balance on the service's
         verified cost evidence. Idempotent for the same operation and
@@ -2758,7 +2402,7 @@ class AuthStore:
                 (operation_id, charged_amount, utc_now(), row["reservation_id"]),
             )
             row = self._metered_row(conn, intent)
-            # Settlement only ever reduces committed authority: recorded even
+            # Record a confirmed settlement even
             # if its audit event cannot be written (an explicit gap instead).
             self._restrictive_audit(
                 conn, audit, self._metered_audit(row), action="metered_settle",
@@ -2766,24 +2410,7 @@ class AuthStore:
             return self._metered_view(row)
 
     def metered_limits(self, grant_id: str) -> dict[str, Any] | None:
-        """Exact limit and use of a metered grant (owner tooling, tests)."""
-        grant = self.db.execute("SELECT * FROM grants WHERE grant_id=?", (grant_id,)).fetchone()
-        if grant is None:
-            return None
-        limit = self._metered_grant_limit(self.db, grant)
-        if limit is None:
-            return None
-        committed = self._metered_committed(self.db, grant_id)
-        return {
-            "grant_id": grant_id,
-            "asset_code": limit["asset_code"],
-            "service_id": limit["service_id"],
-            "max_total_subunits": limit["max_total_subunits"],
-            "committed_subunits": committed,
-            "remaining_subunits": max(0, limit["max_total_subunits"] - committed),
-            "max_invocations": grant["max_invocations"],
-            "invocations_used": grant["invocations_used"],
-        }
+        return self._wallet_limits(grant_id, BALANCE_METERED_CAPABILITY)
 
     # -- trusted commits ---------------------------------------------------
 
@@ -2948,9 +2575,9 @@ class AuthStore:
         """
         amount_usd = check_amount(amount_usd, name="amount_usd")
 
-        if capability in EXACT_LIMIT_CAPABILITIES:
+        if capability in WALLET_CAPABILITIES:
             # Transfer and purchase grants are used only by transfer_reserve
-            # and purchase_reserve, with their exact subunit limits. The
+            # and purchase_reserve, with their own permission checks. The
             # legacy USD budget path never reads, counts against or consumes
             # them, writes no reservation and consumes no invocation.
             return {

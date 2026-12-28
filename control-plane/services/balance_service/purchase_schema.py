@@ -13,7 +13,7 @@ Added by Balance schema version 4, additively (no existing row changes).
   to the existing hold, capture and void operations, which remain the only
   monetary evidence.
 * `purchase_reconcile_cursor`: where the last bounded reconciliation pass
-  stopped (ordering key only, as for transfers).
+  stopped (ordering key and round boundary, as for transfers).
 
 States and the only allowed transitions:
 
@@ -157,7 +157,8 @@ PURCHASE_SCHEMA_STATEMENTS: tuple[str, ...] = (
         created_at TEXT NOT NULL,
         account_id TEXT NOT NULL,
         request_id TEXT NOT NULL,
-        updated_at TEXT NOT NULL
+        updated_at TEXT NOT NULL,
+        round_end  INTEGER NOT NULL DEFAULT 0 CHECK (round_end >= 0)
     )
     """,
 )

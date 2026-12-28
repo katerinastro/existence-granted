@@ -1,15 +1,14 @@
 """Account & Authority: durable authorization of fixed-price purchases (opt-in).
 
-Auth decides identity, permission and limits; Balance alone controls funds.
+Auth decides identity, permission and invocation limits; Balance alone controls funds.
 This module holds Auth's half of the purchase protocol (see
 docs/balance-and-transactions.md, "Fixed-price purchases"). It is separate
-from transfers in every respect: its own capability (`balance_purchase`),
-grants, limit table, authorization table, request-id namespace and audit
+from transfers in its authorization state: its own capability (`balance_purchase`),
+grants, authorization table, request-id namespace and audit
 event types. A transfer grant never authorizes a purchase and vice versa.
 
-* `purchase_grant_limits`: the exact monetary limit of a `balance_purchase`
-  grant, in integer subunits of ONE asset, for ONE service. Legacy USD
-  ceilings are never read as monetary limits: a purchase grant has none.
+* `wallet_permissions` binds a grant to its account, capability, asset
+  and applicable service. Balance alone controls the funds.
 * `purchase_authorizations`: one row per (account_id, request_id), bound to
   the purchase intent digest (common/purchase_intent.py). States:
 
@@ -30,10 +29,8 @@ durably confirmed fulfillment) or `released` (the service durably confirmed
 it did not fulfill; Balance voided the hold). Unlike a transfer claim, which
 always completes, a purchase claim has this second, defined release path.
 
-Monetary limit: `reserved`, `claimed` and `completed` count against the
-grant; `released`, `cancelled` and `denied` do not. Invocation limit: one
-invocation is consumed per reservation and never returned, so it bounds
-authorized attempts, not charges.
+A reservation consumes one invocation even if the operation is later
+released. Balance records the charge and releases any unused funds.
 
 Rows are never deleted; identity columns never change; triggers allow only
 the transitions above. Nothing expires on a timer.
@@ -46,31 +43,8 @@ import sqlite3
 PURCHASE_AUTH_STATES = (
     "reserved", "claimed", "completed", "released", "cancelled", "denied",
 )
-#: States whose amount counts against the grant's monetary limit.
-PURCHASE_COMMITTED_STATES = ("reserved", "claimed", "completed")
 
 PURCHASE_AUTH_SCHEMA_STATEMENTS: tuple[str, ...] = (
-    """
-    CREATE TABLE IF NOT EXISTS purchase_grant_limits (
-        grant_id           TEXT PRIMARY KEY REFERENCES grants(grant_id),
-        asset_code         TEXT NOT NULL,
-        service_id         TEXT NOT NULL,
-        max_total_subunits INTEGER NOT NULL
-                           CHECK (typeof(max_total_subunits) = 'integer'
-                                  AND max_total_subunits > 0),
-        created_at         TEXT NOT NULL
-    )
-    """,
-    """
-    CREATE TRIGGER IF NOT EXISTS purchase_grant_limits_no_update
-    BEFORE UPDATE ON purchase_grant_limits
-    BEGIN SELECT RAISE(ABORT, 'purchase grant limits are immutable'); END
-    """,
-    """
-    CREATE TRIGGER IF NOT EXISTS purchase_grant_limits_no_delete
-    BEFORE DELETE ON purchase_grant_limits
-    BEGIN SELECT RAISE(ABORT, 'purchase grant limits cannot be deleted'); END
-    """,
     """
     CREATE TABLE IF NOT EXISTS purchase_authorizations (
         reservation_id         TEXT PRIMARY KEY,

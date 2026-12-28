@@ -55,6 +55,7 @@ from .accounts import (
 from .authority_inputs import InvalidAuthorityInput, check_amount
 from .outbox import BoundAuditHook, OutboxRelay, audit_hook, enqueue
 from .store import (
+    WALLET_CAPABILITIES,
     OPTIONAL_TOKEN_PREFIXES,
     STATE_FROZEN,
     TOKEN_PREFIXES,
@@ -637,12 +638,8 @@ class AuthService:
         if get_account(self.store.db, account_id) is None:
             raise RpcError("bad_request", "Unknown account")
 
-        if capability == BALANCE_TRANSFER_CAPABILITY:
-            return await self._create_transfer_grant(account_id, args)
-        if capability == BALANCE_PURCHASE_CAPABILITY:
-            return await self._create_purchase_grant(account_id, args)
-        if capability == BALANCE_METERED_CAPABILITY:
-            return await self._create_metered_grant(account_id, args)
+        if capability in WALLET_CAPABILITIES:
+            return await self._create_wallet_grant(account_id, args, capability)
 
         delegatable = args.get("delegatable", False)
         if type(delegatable) is not bool:
@@ -677,42 +674,30 @@ class AuthService:
         await self.relay.flush()
         return result
 
-    async def _create_transfer_grant(
-        self, account_id: str, args: dict[str, Any]
-    ) -> dict[str, Any]:
-        """Owner-created `balance_transfer` grant (opt-in only).
-
-        The limit is exact: `asset_code` plus `max_total_subunits` (an
-        integer of subunits). Optional `max_invocations` and
-        `expires_in_days` bind as for other grants. A legacy USD ceiling,
-        delegation or a scope are refused, not ignored.
-        """
-        if not self.balance_transfers_enabled:
-            # Same answer as an unknown token capability: the form does not
-            # exist unless transfers are enabled.
-            raise RpcError("bad_request", f"unknown capability {BALANCE_TRANSFER_CAPABILITY!r}")
-        allowed = {
-            "capability", "account_id", "asset_code", "max_total_subunits",
-            "max_invocations", "expires_in_days", "created_by",
+    async def _create_wallet_grant(self, account_id, args, capability):
+        handlers = {
+            BALANCE_TRANSFER_CAPABILITY: (self.balance_transfers_enabled, self.store.create_transfer_grant),
+            BALANCE_PURCHASE_CAPABILITY: (self.balance_purchases_enabled, self.store.create_purchase_grant),
+            BALANCE_METERED_CAPABILITY: (self.balance_metered_enabled, self.store.create_metered_grant),
         }
+        enabled, create = handlers[capability]
+        if not enabled:
+            raise RpcError("bad_request", f"unknown capability {capability!r}")
+        allowed = {"capability", "account_id", "asset_code",
+                   "max_invocations", "expires_in_days", "created_by"}
+        if capability != BALANCE_TRANSFER_CAPABILITY:
+            allowed.add("service_id")
         neutral = {"max_spend_usd": None, "delegatable": False, "scope": {}}
         for key in set(args) - allowed:
             if key not in neutral or args[key] != neutral[key] or (
                 key == "delegatable" and type(args[key]) is not bool
             ):
-                raise RpcError("bad_request", f"unsupported transfer grant field {key!r}")
+                raise RpcError("bad_request", f"unsupported grant field {key!r}")
+        fields = {k: args.get(k) for k in allowed - {"account_id", "capability", "created_by"}}
         try:
-            result = self.store.create_transfer_grant(
-                account_id=account_id,
-                asset_code=args.get("asset_code"),
-                max_total_subunits=args.get("max_total_subunits"),
-                max_invocations=args.get("max_invocations"),
-                expires_in_days=args.get("expires_in_days"),
-                created_by=str(args.get("created_by") or "OWNER"),
-                audit=audit_hook(
-                    "grant.created", actor="OWNER",
-                    payload=lambda r: {**r, "scope": {}},
-                ),
+            result = create(
+                account_id=account_id, **fields, created_by=str(args.get("created_by") or "OWNER"),
+                audit=audit_hook("grant.created", actor="OWNER", payload=lambda r: {**r, "scope": {}}),
             )
         except InvalidAuthorityInput as exc:
             raise RpcError("bad_request", str(exc)) from None
@@ -780,45 +765,6 @@ class AuthService:
 
     # -- fixed-price purchases: owner grants, Balance uid verbs, opt-in -----
 
-    async def _create_purchase_grant(
-        self, account_id: str, args: dict[str, Any]
-    ) -> dict[str, Any]:
-        """Owner-created `balance_purchase` grant (opt-in only).
-
-        Exact limit: `asset_code`, `service_id` and `max_total_subunits`.
-        Optional `max_invocations` and `expires_in_days`. A USD ceiling,
-        delegation or a scope are refused, not ignored."""
-        if not self.balance_purchases_enabled:
-            raise RpcError("bad_request", f"unknown capability {BALANCE_PURCHASE_CAPABILITY!r}")
-        allowed = {
-            "capability", "account_id", "asset_code", "service_id", "max_total_subunits",
-            "max_invocations", "expires_in_days", "created_by",
-        }
-        neutral = {"max_spend_usd": None, "delegatable": False, "scope": {}}
-        for key in set(args) - allowed:
-            if key not in neutral or args[key] != neutral[key] or (
-                key == "delegatable" and type(args[key]) is not bool
-            ):
-                raise RpcError("bad_request", f"unsupported purchase grant field {key!r}")
-        try:
-            result = self.store.create_purchase_grant(
-                account_id=account_id,
-                asset_code=args.get("asset_code"),
-                service_id=args.get("service_id"),
-                max_total_subunits=args.get("max_total_subunits"),
-                max_invocations=args.get("max_invocations"),
-                expires_in_days=args.get("expires_in_days"),
-                created_by=str(args.get("created_by") or "OWNER"),
-                audit=audit_hook(
-                    "grant.created", actor="OWNER",
-                    payload=lambda r: {**r, "scope": {}},
-                ),
-            )
-        except InvalidAuthorityInput as exc:
-            raise RpcError("bad_request", str(exc)) from None
-        await self.relay.flush()
-        return result
-
     def _require_purchases(self) -> None:
         if not self.balance_purchases_enabled:
             raise RpcError("denied")
@@ -882,46 +828,6 @@ class AuthService:
         ))
 
     # -- metered activity: owner grants, Balance uid verbs, opt-in ----------
-
-    async def _create_metered_grant(
-        self, account_id: str, args: dict[str, Any]
-    ) -> dict[str, Any]:
-        """Owner-created `balance_metered` grant (opt-in only).
-
-        Exact lifetime limit: `asset_code`, `service_id` and
-        `max_total_subunits`. Optional `max_invocations` and
-        `expires_in_days`. A USD ceiling, delegation or a scope are refused,
-        not ignored."""
-        if not self.balance_metered_enabled:
-            raise RpcError("bad_request", f"unknown capability {BALANCE_METERED_CAPABILITY!r}")
-        allowed = {
-            "capability", "account_id", "asset_code", "service_id", "max_total_subunits",
-            "max_invocations", "expires_in_days", "created_by",
-        }
-        neutral = {"max_spend_usd": None, "delegatable": False, "scope": {}}
-        for key in set(args) - allowed:
-            if key not in neutral or args[key] != neutral[key] or (
-                key == "delegatable" and type(args[key]) is not bool
-            ):
-                raise RpcError("bad_request", f"unsupported metered grant field {key!r}")
-        try:
-            result = self.store.create_metered_grant(
-                account_id=account_id,
-                asset_code=args.get("asset_code"),
-                service_id=args.get("service_id"),
-                max_total_subunits=args.get("max_total_subunits"),
-                max_invocations=args.get("max_invocations"),
-                expires_in_days=args.get("expires_in_days"),
-                created_by=str(args.get("created_by") or "OWNER"),
-                audit=audit_hook(
-                    "grant.created", actor="OWNER",
-                    payload=lambda r: {**r, "scope": {}},
-                ),
-            )
-        except InvalidAuthorityInput as exc:
-            raise RpcError("bad_request", str(exc)) from None
-        await self.relay.flush()
-        return result
 
     def _require_metered(self) -> None:
         if not self.balance_metered_enabled:

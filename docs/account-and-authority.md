@@ -33,8 +33,9 @@ Credentials are not the agent's identity.
 ### Grants
 
 A grant gives an account permission to use a capability.
-It can limit how much the account can spend, how many
-times it can use the capability, and for how long.
+A grant can limit uses and duration. Legacy USD permissions
+may also limit spending. For wallet actions, Balance alone
+checks funds and records holds and charges.
 
 ### Delegation
 
@@ -51,7 +52,7 @@ revocation rules of the grant.
 ### Reservations and freeze
 
 A reservation checks the system state, the credential,
-the grant and the budget, and records the reservation,
+the grant and any applicable limits, and records the reservation,
 all in one write transaction. A freeze committed before
 that transaction denies it (`frozen`) and nothing is
 reserved or consumed. A freeze committed after it does
@@ -334,6 +335,31 @@ off; if it is switched on again before they expire, they
 are accepted again. Revoke them explicitly if that is not
 wanted.)
 
+### Wallet permissions
+
+For each enabled action, the owner calls `create_grant` with
+`account_id`, `capability` and the fields below. The account
+must own the wallet it uses.
+
+| Capability | Required binding fields |
+| --- | --- |
+| `balance_transfer` | `asset_code` |
+| `balance_purchase` | `asset_code`, `service_id` |
+| `balance_metered` | `asset_code`, `service_id` |
+
+Optional limits are `max_invocations` and `expires_in_days`.
+Omit `max_total_subunits` even for zero. Sending it returns
+`bad_request`. Omit `max_spend_usd`, `scope` and `delegatable`.
+A successful reservation uses one invocation, even if the
+activity later costs nothing. Retries reuse that reservation.
+
+Auth records the binding in `wallet_permissions`. The `grants`
+RPC lists active permissions with the asset and applicable
+service. These permissions cannot be delegated or used by
+`usage_reserve`. To fund another account, transfer units to it.
+Balance checks the paying wallet and available funds on each
+operation. See [Balance & Transactions](balance-and-transactions.md).
+
 ### Internal transfer authorization (opt-in)
 
 Off by default. When `service_users.balance` is set and
@@ -346,18 +372,6 @@ Off by default. When `service_users.balance` is set and
   and execution, revoked like other tokens, and never
   minted by `/token/refresh`. It is separate from
   `balance_read`; neither can stand in for the other.
-- The owner's `create_grant` accepts
-  `capability: balance_transfer` with `asset_code` and
-  `max_total_subunits` (an exact integer of subunits,
-  required), plus optional `max_invocations` and
-  `expires_in_days`. `max_spend_usd`, `delegatable` and a
-  scope are refused, and `delegate_grant` refuses transfer
-  grants. The limit lives in `transfer_grant_limits`; the
-  REAL USD columns are never used for it. The legacy
-  `usage_reserve` path refuses the `balance_transfer`
-  capability outright (`unsupported_grant`, nothing
-  written, no invocation consumed), so it can never consume
-  or count against a transfer grant.
 - The Balance uid may introspect `balance_transfer` tokens
   and call four verbs that exist only with the opt-in:
   `transfer_reserve` (durable reservation against the
@@ -395,33 +409,14 @@ balances; Balance never decides permission.
 Off by default. When `service_users.balance` is set and
 `balance.account_purchases` is the boolean `true` (see
 [Balance & Transactions](balance-and-transactions.md),
-"Fixed-price purchases"). Separate from transfers in every
-respect: capability, grants, limit and authorization
-tables, request ids and audit events.
+"Fixed-price purchases"). Purchases have their own capability,
+authorization records, request ids and audit events.
 
 - The owner's `issue_token` accepts the `balance_purchase`
   capability (prefix `cpbpu_`), bound to an account and
   execution, never minted by `/token/refresh`. A read or
   transfer token is never accepted for a purchase, and a
   purchase token is never accepted for a read or transfer.
-- The owner's `create_grant` accepts
-  `capability: balance_purchase` with `asset_code`,
-  `service_id` and `max_total_subunits` (all required),
-  plus optional `max_invocations` and `expires_in_days`.
-  `max_spend_usd`, `delegatable` and a scope are refused,
-  and `delegate_grant` refuses purchase grants. A purchase
-  grant of any other form is refused at use
-  (`unsupported_grant`). The limit lives in
-  `purchase_grant_limits`. The legacy `usage_reserve` path
-  refuses the `balance_purchase` capability outright, so it
-  can never consume or count against a purchase grant.
-- **Monetary limit vs invocation limit.** The price of a
-  `reserved`, `claimed` or `completed` (charged) purchase
-  counts against `max_total_subunits`; a `released`,
-  `cancelled` or `denied` one does not. One invocation is
-  consumed per successful reservation and is never
-  returned, also not on release: `max_invocations` bounds
-  authorized attempts, not charges.
 - The Balance uid may introspect `balance_purchase` tokens
   and call five verbs that exist only with the opt-in:
   `purchase_reserve`, `purchase_claim` (the single-use
@@ -429,8 +424,7 @@ tables, request ids and audit events.
   `purchase_cancel` (only before the claim),
   `purchase_complete` (records the capture: charged) and
   `purchase_release` (a claimed purchase whose fulfillment
-  the service confirmed as not done: the price is released
-  from the grant). A claimed purchase ends `completed` or
+  the service confirmed as not done). A claimed purchase ends `completed` or
   `released`, never `denied` or `cancelled`; a completed
   one is never released and a released one never completed.
   All are idempotent per (account, purchase id) and bound
@@ -447,11 +441,11 @@ tables, request ids and audit events.
 Off by default. When `service_users.balance` is set and
 `balance.account_metered` is the boolean `true` (see
 [Balance & Transactions](balance-and-transactions.md),
-"Metered activity settlement"). Separate from transfers and
-purchases in every respect: capability, grants, limit and
-authorization tables (`metered_grant_limits`,
-`metered_authorizations`, in `metered_authority.py`),
-request ids and audit events.
+"Metered activity settlement"). Metered actions have their
+own capability, authorization records, request ids and audit
+events. Balance holds the quoted maximum and releases unused
+funds when settling. Verified cost above the maximum creates
+an incident without increasing the charge beyond that maximum.
 
 - The owner's `issue_token` accepts the `balance_metered`
   capability (prefix `cpbmt_`), bound to an account and
@@ -459,27 +453,6 @@ request ids and audit events.
   token is accepted for metered work, and a metered token
   is accepted for nothing else. No token or grant is issued
   automatically.
-- The owner's `create_grant` accepts
-  `capability: balance_metered` with `asset_code`,
-  `service_id` and `max_total_subunits` (all required; an
-  exact lifetime limit in integer subunits), plus optional
-  `max_invocations` and `expires_in_days`. A USD ceiling,
-  delegation and a scope are refused, `delegate_grant`
-  refuses metered grants, and any other metered grant form
-  is refused at use (`unsupported_grant`). The legacy
-  `usage_reserve` path refuses `balance_metered` outright:
-  legacy floating-point USD budgets are never read as, or
-  converted into, metered monetary authority.
-- **Monetary limit.** A `reserved` or `claimed` activity
-  counts its full authorized maximum; a `settled` one counts
-  only the amount actually charged (the unused remainder is
-  released); `cancelled` and `denied` count nothing. A
-  verified cost above the maximum is never counted or
-  charged beyond the maximum; Balance records the
-  difference as a system-side incident.
-- **Invocation limit.** One invocation is consumed per
-  successful reservation and never returned, also at zero
-  cost: `max_invocations` bounds authorized attempts.
 - The Balance uid may introspect `balance_metered` tokens
   and call four verbs that exist only with the opt-in:
   `metered_reserve` (authority for the maximum, before any
@@ -500,19 +473,11 @@ request ids and audit events.
   Payloads carry identifiers, the service id and state;
   never amounts, costs, wallets or assets.
 
-## Example
+## Wallet example
 
-Suppose Account A has permission to spend up to $100
-on model inference.
-
-If delegation is allowed, Account A can delegate
-part of that permission to Account B.
-
-Account B does not receive an additional budget.
-Its spending remains subject to the original grant's
-limits.
-
-The agents cannot change these limits themselves.
+Account A transfers 20 units to Account B. If B already had
+5 available units, it can spend up to 25 on an authorized
+action. A retains no authority over the transferred units.
 
 ## Security
 
