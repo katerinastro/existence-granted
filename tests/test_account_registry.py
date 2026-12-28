@@ -80,8 +80,8 @@ def test_execution_requires_existing_account(store):
             )
 
 
-def test_migration_preserves_existing_data(store, config):
-    token = store.issue_token(
+def test_unversioned_auth_with_data_is_refused_intact(store, config):
+    store.issue_token(
         capability="infer",
         agent_id="test-agent",
         bound_ip=None,
@@ -102,27 +102,44 @@ def test_migration_preserves_existing_data(store, config):
         conn.execute("DROP TABLE accounts")
         conn.execute("PRAGMA user_version = 0")
 
-    store.db.close()
+    before = list(store.db.iterdump())
+    with pytest.raises(RuntimeError, match="unversioned auth database"):
+        AuthStore(config.paths.auth_db, limits=limits_from_config(config.raw), config_raw=config.raw)
+    assert store.db.execute("PRAGMA user_version").fetchone()[0] == 0
+    assert list(store.db.iterdump()) == before
 
-    reopened = AuthStore(
-        config.paths.auth_db,
-        limits=limits_from_config(config.raw),
-        config_raw=config.raw,
-    )
 
+def test_fresh_auth_setup_rolls_back_all_tables_and_can_retry(config, monkeypatch):
+    from services.auth_service import store as module
+
+    path = config.paths.auth_db
+    monkeypatch.setattr(module, "WALLET_SCHEMA", module.WALLET_SCHEMA + ("invalid statement",))
+    with pytest.raises(sqlite3.OperationalError):
+        AuthStore(path, limits={}, config_raw=config.raw)
+    db = sqlite3.connect(path)
     try:
-        # 7 = current schema, including the audit outbox and audit gaps.
-        assert reopened.db.execute(
-            "PRAGMA user_version"
-        ).fetchone()[0] == 7
-
-        assert reopened.introspect(
-            token["token"],
-            capability="infer",
-            source_ip=None,
-        )["valid"] is True
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()[0] == 0
     finally:
-        reopened.db.close()
+        db.close()
+    monkeypatch.undo()
+    AuthStore(path, limits={}, config_raw=config.raw).db.close()
+
+
+def test_auth_rejects_missing_claim_column_even_at_current_version(store, config):
+    store.db.execute("ALTER TABLE reservations DROP COLUMN claimed_at")
+    before = list(store.db.iterdump())
+    with pytest.raises(RuntimeError, match="incompatible auth database"):
+        AuthStore(config.paths.auth_db, limits={}, config_raw=config.raw)
+    assert list(store.db.iterdump()) == before
+
+
+def test_missing_system_state_is_not_reset_to_active_on_restart(store, config):
+    store.db.execute("DELETE FROM system_state WHERE key='state'")
+    before = list(store.db.iterdump())
+    with pytest.raises(RuntimeError, match="missing auth system state"):
+        AuthStore(config.paths.auth_db, limits={}, config_raw=config.raw)
+    assert list(store.db.iterdump()) == before
 
 
 def test_accounts_survive_restart(store, config):

@@ -39,7 +39,7 @@ any particular model, provider, runtime, or framework.
 | Lifecycle | Planned |
 | External World | Planned |
 | Provenance | Planned |
-| Universal Gateway | Planned |
+| [Universal Gateway](docs/universal-gateway.md) | Offline synthetic metered inference only (opt-in, not deployed) |
 
 ## Project status
 

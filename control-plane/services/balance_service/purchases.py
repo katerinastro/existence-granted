@@ -11,10 +11,10 @@ moves only through the existing hold, capture and void operations.
 
 Who decides what
 ----------------
-* Account & Authority decides identity, permission and limits: a
+* Account & Authority decides identity, permission and invocation limits: a
   `balance_purchase` token (never a read or transfer token) names the
-  account and execution; a purchase grant for this asset and service, with
-  an exact subunit limit, must have room for the price.
+  account and execution; a purchase requires a grant for this
+  asset and service.
 * This store decides funds: the paying wallet must be the account's own
   agent wallet with the price available. No overdraft, credit or minting.
 * The service decides fulfillment and owns the result. The coordinator never
@@ -45,8 +45,8 @@ Protocol (durable on each side; no network wait inside a SQLite transaction)
      for another fulfillment or order: nothing changes. The hold
      stays, nothing is charged or released, and the work is not re-run:
      asking again only returns what the service recorded.
-6. Auth `purchase_complete` (charged) or `purchase_release` (not charged:
-   the price stops counting against the grant). Bookkeeping; the funds
+6. Auth `purchase_complete` (charged) or `purchase_release` (not charged).
+   The funds
    were already decided in step 5.
 
 Before the claim the payer may cancel (`cancelling`: Auth first, then the
@@ -87,7 +87,9 @@ from common.purchase_intent import (
 )
 from common.sockrpc import CallContext, RpcError, RpcServer, UidPolicy
 
+from .auth_reply import matches_reply
 from .account_reads import check_caller_roles
+from .payer import available_in, verify_payer
 from .errors import (
     BalanceError,
     IdempotencyConflict,
@@ -102,7 +104,6 @@ from .purchase_schema import PURCHASE_TERMINAL_STATES
 from .store import (
     CAP_SETUP,
     ID_RE,
-    KIND_AGENT,
     KIND_SYSTEM,
     BalanceStore,
     TrustedCaller,
@@ -117,7 +118,6 @@ log = logging.getLogger(__name__)
 #: Verbs of the purchase interface. Nothing else is reachable through it.
 PURCHASE_VERBS = ("purchase_submit", "purchase_status", "purchase_cancel", "purchase_result")
 
-USABLE_STATES = frozenset({"ACTIVE", "THROTTLED"})
 
 #: Category of the hold, capture and void operations of a purchase.
 #: Distinct from "transfer".
@@ -349,29 +349,7 @@ class BalancePurchases:
 
     async def verify(self, token: object, source_ip: object) -> VerifiedBuyer:
         self._require_enabled()
-        if not isinstance(token, str) or not token:
-            raise RpcError("unauthorized")
-        if source_ip is not None and not isinstance(source_ip, str):
-            raise RpcError("bad_request", "source_ip must be a string")
-        result = await self.authority.introspect(
-            token, capability=BALANCE_PURCHASE_CAPABILITY, source_ip=source_ip,
-        )
-        if not result.valid:
-            if result.reason == "auth_unavailable":
-                raise RpcError("auth_unavailable")
-            raise RpcError("unauthorized")
-        if (
-            result.capability != BALANCE_PURCHASE_CAPABILITY
-            or result.system_state not in USABLE_STATES
-        ):
-            raise RpcError("unauthorized")
-        ids = (result.account_id, result.execution_id, result.token_id)
-        if not all(isinstance(v, str) and v for v in ids):
-            raise RpcError("unauthorized")
-        try:
-            TrustedCaller(result.account_id)
-        except InvalidRequest:
-            raise RpcError("unauthorized") from None
+        ids = await verify_payer(self.authority, BALANCE_PURCHASE_CAPABILITY, token, source_ip)
         return VerifiedBuyer(*ids)
 
     # -- durable records ---------------------------------------------------------
@@ -497,21 +475,8 @@ class BalancePurchases:
                 # A retired offer, or one whose service is not registered
                 # with this coordinator, looks like an unknown one.
                 raise RpcError("not_found")
-            source = conn.execute(
-                "SELECT a.account_id, a.asset_code, a.kind, a.owner_ref, b.posted, b.held "
-                "FROM accounts a JOIN balances b ON b.account_id = a.account_id "
-                "WHERE a.account_id = ?",
-                (intent["payer_account_id"],),
-            ).fetchone()
-            if (
-                source is None
-                or source["kind"] != KIND_AGENT
-                or source["owner_ref"] != intent["account_id"]
-            ):
-                raise RpcError("not_found")
-            if source["asset_code"] != intent["asset_code"]:
-                raise RpcError("bad_request", "the paying wallet holds another asset")
-            if intent["amount"] > source["posted"] - source["held"]:
+            available = available_in(conn, intent)
+            if intent["amount"] > available:
                 # Not authoritative (the hold re-checks), but avoids
                 # reserving authority for a purchase that cannot be funded.
                 raise RpcError("insufficient_funds")
@@ -546,17 +511,10 @@ class BalancePurchases:
             log.warning("purchase %s: %s unresolved (%s); state kept",
                         row["request_id"], verb, exc.code)
             return None
-        if not isinstance(result, dict) or result.get("outcome") not in AUTH_OUTCOMES:
-            log.error("purchase %s: malformed %s answer; state kept", row["request_id"], verb)
-            return None
-        reservation_id = result.get("reservation_id")
-        if (
-            row["reservation_id"] is not None
-            and reservation_id is not None
-            and reservation_id != row["reservation_id"]
-        ):
-            log.critical("purchase %s: Auth answered %s for another reservation; state kept",
-                         row["request_id"], verb)
+        if not matches_reply(result, AUTH_OUTCOMES, row["reservation_id"], extra,
+                             flow="purchase", intent_digest=row["intent_digest"]):
+            log.error("purchases %s: malformed or mismatched %s reply; state kept",
+                      row["request_id"], verb)
             return None
         if result["outcome"] in ("conflict", "unknown"):
             log.critical("purchase %s: Auth answered %s to %s; state kept for review",
@@ -966,7 +924,7 @@ class BalancePurchases:
         self._require_enabled()
         if type(limit) is not int or not 1 <= limit <= 10_000:
             raise ValueError("limit must be an integer from 1 to 10000")
-        keys = self._next_batch(limit)
+        keys = self.store._next_batch("purchase", limit)
         summary = {"examined": 0, "resolved": 0, "unresolved": 0}
         for key in keys:
             summary["examined"] += 1
@@ -982,47 +940,6 @@ class BalancePurchases:
             )
             summary["resolved" if done else "unresolved"] += 1
         return summary
-
-    def _next_batch(self, limit: int) -> list[sqlite3.Row]:
-        unresolved = (
-            "(state NOT IN ('completed', 'failed', 'cancelled', 'denied') "
-            "OR (state IN ('completed', 'failed') AND auth_finalized = 0))"
-        )
-        columns = "SELECT created_at, account_id, request_id FROM purchase_requests"
-        order = "ORDER BY created_at, account_id, request_id"
-        with transaction(self.store.db) as conn:
-            cursor = conn.execute(
-                "SELECT created_at, account_id, request_id FROM purchase_reconcile_cursor "
-                "WHERE singleton = 1"
-            ).fetchone()
-            if cursor is None:
-                keys = conn.execute(
-                    f"{columns} WHERE {unresolved} {order} LIMIT ?", (limit,),
-                ).fetchall()
-            else:
-                position = (cursor["created_at"], cursor["account_id"], cursor["request_id"])
-                keys = conn.execute(
-                    f"{columns} WHERE {unresolved} "
-                    f"AND (created_at, account_id, request_id) > (?, ?, ?) {order} LIMIT ?",
-                    (*position, limit),
-                ).fetchall()
-                if len(keys) < limit:
-                    keys += conn.execute(
-                        f"{columns} WHERE {unresolved} "
-                        f"AND (created_at, account_id, request_id) <= (?, ?, ?) {order} LIMIT ?",
-                        (*position, limit - len(keys)),
-                    ).fetchall()
-            if keys:
-                last = keys[-1]
-                conn.execute(
-                    "INSERT INTO purchase_reconcile_cursor "
-                    "(singleton, created_at, account_id, request_id, updated_at) "
-                    "VALUES (1, ?, ?, ?, ?) ON CONFLICT(singleton) DO UPDATE SET "
-                    "created_at = excluded.created_at, account_id = excluded.account_id, "
-                    "request_id = excluded.request_id, updated_at = excluded.updated_at",
-                    (last["created_at"], last["account_id"], last["request_id"], utc_now()),
-                )
-        return keys
 
     def verify_purchases(self) -> dict[str, Any]:
         """Each purchase matches its offer and the ledger: a completed one has

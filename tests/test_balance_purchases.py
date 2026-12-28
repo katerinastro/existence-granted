@@ -49,7 +49,6 @@ from common.transfer_intent import intent_digest
 from services.auth_service.accounts import create_account, create_execution
 from services.auth_service.service import AuthService
 from services.balance_service.errors import InvalidRequest, NotAuthorized, SetupConflict
-from services.balance_service.metered_schema import METERED_TABLES
 from services.balance_service.purchases import (
     PURCHASE_VERBS,
     BalancePurchases,
@@ -255,10 +254,10 @@ async def new_buyer(auth: AuthService, cfg, wallet: str) -> Buyer:
     return Buyer(account_id, execution_id, token, wallet)
 
 
-async def purchase_grant(w, who: Buyer, max_total: int, *, service=SVC, **extra) -> dict:
+async def purchase_grant(w, who: Buyer, *, service=SVC, **extra) -> dict:
     return await w.auth.create_grant(ctx(w.cfg, Role.DASH), {
         "capability": BALANCE_PURCHASE_CAPABILITY, "account_id": who.account_id,
-        "asset_code": ASSET, "service_id": service, "max_total_subunits": max_total, **extra,
+        "asset_code": ASSET, "service_id": service, **extra,
     })
 
 
@@ -274,7 +273,7 @@ def snapshot_balance(store: BalanceStore) -> dict[str, list[tuple]]:
 def snapshot_auth(auth: AuthService) -> dict[str, list[tuple]]:
     return {
         t: [tuple(r) for r in auth.store.db.execute(f"SELECT * FROM {t} ORDER BY rowid")]
-        for t in ("grants", "purchase_authorizations", "purchase_grant_limits",
+        for t in ("grants", "purchase_authorizations", "wallet_permissions",
                   "transfer_authorizations")
     }
 
@@ -416,7 +415,7 @@ async def world(config, tmp_path):
     store.issue(FUNDER, "fund-b", asset_code=ASSET, amount=3 * UNIT,
                 to_account_id="wallet-b", funding_ref="funding-b")
     w.supply = 13 * UNIT
-    w.grant = await purchase_grant(w, alice, 5 * UNIT)
+    w.grant = await purchase_grant(w, alice)
     yield w
     close_world(w)
     w.auth.store.db.close()
@@ -455,8 +454,7 @@ async def test_shipped_config_does_not_enable_purchases(config, tmp_path):
             ("issue_token", {"capability": BALANCE_PURCHASE_CAPABILITY, "account_id": account_id,
                              "execution_id": execution_id, "bound_ip": IP}),
             ("create_grant", {"capability": BALANCE_PURCHASE_CAPABILITY, "account_id": account_id,
-                              "asset_code": ASSET, "service_id": SVC,
-                              "max_total_subunits": UNIT}),
+                              "asset_code": ASSET, "service_id": SVC}),
         ):
             with pytest.raises(RpcError) as excinfo:
                 await getattr(auth, name)(ctx(cfg, Role.DASH), args)
@@ -593,10 +591,8 @@ async def test_purchase_settles_exactly_once_and_result_is_free(world):
     assert (arow["state"], arow["operation_id"], arow["grant_id"]) == (
         "completed", view["operation_id"], world.grant["grant_id"],
     )
-    limits = world.auth.store.purchase_limits(world.grant["grant_id"])
-    assert (limits["committed_subunits"], limits["remaining_subunits"]) == (
-        PRICE, 5 * UNIT - PRICE,
-    )
+    limits = check_totals(world.auth.store, world.grant["grant_id"])
+    assert limits["committed_subunits"] == PRICE
     assert limits["invocations_used"] == 1
     assert_consistent(world)
 
@@ -679,7 +675,7 @@ async def test_service_refuses_an_offer_it_does_not_sell_at_that_price(world):
     assert bal(world, "svc-revenue") == (0, 0, 0)
     assert world.service.work_runs == []
     assert auth_row(world, world.alice, "p-1")["state"] == "released"
-    assert world.auth.store.purchase_limits(world.grant["grant_id"])["committed_subunits"] == 0
+    assert check_totals(world.auth.store, world.grant["grant_id"])["committed_subunits"] == 0
     assert (await verb_error(world, "purchase_result", world.alice, "p-1")).code == "not_settled"
     assert_consistent(world)
 
@@ -699,7 +695,7 @@ async def test_conflicting_requests_are_refused_and_change_nothing(world):
     assert (await buy_error(world, world.alice, "p-1", token=other_exec_token)).code == "conflict"
     assert (snapshot_balance(world.store), snapshot_auth(world.auth)) == before
     # The same request id of another account is unrelated.
-    await purchase_grant(world, world.bob, UNIT * 3)
+    await purchase_grant(world, world.bob)
     assert (await buy(world, world.bob, "p-1"))["state"] == "completed"
     assert view == await verb(world, "purchase_status", world.alice, "p-1")
     assert_consistent(world)
@@ -729,7 +725,7 @@ async def test_purchase_and_transfer_namespaces_and_authority_are_separate(world
     # A transfer grant does not authorize a purchase (bob has only that).
     await world.auth.create_grant(ctx(world.cfg, Role.DASH), {
         "capability": BALANCE_TRANSFER_CAPABILITY, "account_id": world.bob.account_id,
-        "asset_code": ASSET, "max_total_subunits": 10 * UNIT,
+        "asset_code": ASSET,
     })
     view = await buy(world, world.bob, "p-1")
     assert (view["state"], view["reason"]) == ("denied", "no_active_grant")
@@ -761,9 +757,9 @@ async def test_purchase_and_transfer_namespaces_and_authority_are_separate(world
 async def test_unsupported_authority_forms_are_refused_not_ignored(world):
     dash = ctx(world.cfg, Role.DASH)
     base = {"capability": BALANCE_PURCHASE_CAPABILITY, "account_id": world.bob.account_id,
-            "asset_code": ASSET, "service_id": SVC, "max_total_subunits": UNIT}
+            "asset_code": ASSET, "service_id": SVC}
     for extra in ({"max_spend_usd": 5.0}, {"delegatable": True}, {"scope": {"x": 1}},
-                  {"max_total_subunits": 1.5}, {"max_total_subunits": 0},
+                  {"max_total_subunits": UNIT}, {"max_total_subunits": 1.5}, {"max_total_subunits": 0},
                   {"service_id": "Bad Service"}):
         with pytest.raises(RpcError) as excinfo:
             await world.auth.create_grant(dash, {**base, **extra})
@@ -773,7 +769,7 @@ async def test_unsupported_authority_forms_are_refused_not_ignored(world):
     with pytest.raises(RpcError):
         await world.auth.create_grant(dash, missing)
 
-    # A purchase-capability grant written by another path (no exact limit).
+    # A purchase-capability grant written by another path (no wallet permission).
     with transaction(world.auth.store.db) as conn:
         conn.execute(
             "INSERT INTO grants (grant_id, capability, scope, max_spend_usd, max_invocations, "
@@ -785,28 +781,28 @@ async def test_unsupported_authority_forms_are_refused_not_ignored(world):
     assert (view["state"], view["reason"]) == ("denied", "unsupported_grant")
 
     # The legacy USD budget path never touches purchase grants.
-    used = world.auth.store.purchase_limits(world.grant["grant_id"])["invocations_used"]
+    used = check_totals(world.auth.store, world.grant["grant_id"])["invocations_used"]
     legacy = world.auth.store.reserve(capability=BALANCE_PURCHASE_CAPABILITY, amount_usd=0.0,
                                       account_id=world.alice.account_id)
     assert (legacy["granted"], legacy["reason"]) == (False, "unsupported_grant")
-    assert world.auth.store.purchase_limits(world.grant["grant_id"])["invocations_used"] == used
+    assert check_totals(world.auth.store, world.grant["grant_id"])["invocations_used"] == used
 
 
-async def test_monetary_limit_is_exact_and_invocations_are_separate(world):
+async def test_wallet_spend_and_invocations_are_separate(world):
     grant = world.grant["grant_id"]
     assert (await buy(world, world.alice, "p-1"))["state"] == "completed"
     assert (await buy(world, world.alice, "p-2", ref="q-empty"))["state"] == "failed"
     # The failed one was released: its price no longer counts.
-    limits = world.auth.store.purchase_limits(grant)
+    limits = check_totals(world.auth.store, grant)
     assert (limits["committed_subunits"], limits["invocations_used"]) == (PRICE, 2)
     assert (await buy(world, world.alice, "p-3"))["state"] == "completed"
-    view = await buy(world, world.alice, "p-4")              # 3 * PRICE > 5 UNIT
-    assert (view["state"], view["reason"]) == ("denied", "grant_exhausted")
-    limits = world.auth.store.purchase_limits(grant)
-    assert (limits["committed_subunits"], limits["invocations_used"]) == (2 * PRICE, 3)
+    assert (await buy(world, world.alice, "p-4"))["state"] == "completed"
+    limits = check_totals(world.auth.store, grant)
+    assert (limits["committed_subunits"], limits["invocations_used"]) == (3 * PRICE, 4)
+    assert bal(world, "wallet-a")[0] == 10 * UNIT - 3 * PRICE
 
     # An invocation limit binds independently of money.
-    await purchase_grant(world, world.bob, 10 * UNIT, max_invocations=1)
+    await purchase_grant(world, world.bob, max_invocations=1)
     assert (await buy(world, world.bob, "b-1", ref="q-empty"))["state"] == "failed"
     view = await buy(world, world.bob, "b-2")
     assert (view["state"], view["reason"]) == ("denied", "grant_exhausted")
@@ -815,7 +811,7 @@ async def test_monetary_limit_is_exact_and_invocations_are_separate(world):
 
 
 async def test_funds_are_checked_before_authority_and_at_the_hold(world):
-    await purchase_grant(world, world.bob, 10 * UNIT)
+    await purchase_grant(world, world.bob)
     store = world.store
     store.hold(TrustedCaller(world.bob.account_id), "block", from_account_id="wallet-b",
                payee_account_id="svc-revenue", amount=2 * UNIT)
@@ -859,7 +855,7 @@ async def test_confirmed_failure_is_not_charged_and_releases_everything(world, r
     assert (arow["state"], arow["reason"], arow["operation_id"]) == (
         "released", reason, view["void_operation_id"],
     )
-    assert world.auth.store.purchase_limits(world.grant["grant_id"])["committed_subunits"] == 0
+    assert check_totals(world.auth.store, world.grant["grant_id"])["committed_subunits"] == 0
     assert (await verb_error(world, "purchase_result", world.alice, "p-1")).code == "not_settled"
     # A released purchase is never turned into a charge.
     intent = world.purchases._intent(world.purchases._row(world.alice.account_id, "p-1"))
@@ -915,6 +911,30 @@ async def test_interrupted_fulfillment_with_stored_result_is_charged_once(world)
     assert len(world.service.work_runs) == 1
     got = await verb(world, "purchase_result", world.alice, "p-1")
     assert (got["result_ref"], got["content"]) == (view["result_ref"], ANSWER)
+    assert_consistent(world)
+
+
+async def test_purchase_round_survives_restart_and_continuous_arrivals(world):
+    async def hold(rid):
+        world.authority.faults["purchase_claim"] = ["down"]
+        assert (await buy(world, world.alice, rid))["state"] == "held"
+
+    await hold("r1")
+    await hold("r2")
+    world.authority.faults["purchase_claim"] = ["down"]
+    assert (await world.purchases.reconcile(limit=1))["unresolved"] == 1
+
+    # Auth recovers for retries. Each pass gets another interrupted request.
+    for arrival, expected in (("r3", "r2"), ("r4", "r1")):
+        await hold(arrival)
+        close_world(world)
+        open_world(world)
+        assert await world.purchases.reconcile(limit=1) == {
+            "examined": 1, "resolved": 1, "unresolved": 0,
+        }
+        assert world.purchases._row(world.alice.account_id, expected)["state"] == "completed"
+        assert world.purchases._row(world.alice.account_id, arrival)["state"] == "held"
+    assert bal(world, "svc-revenue")[0] == 2 * PRICE
     assert_consistent(world)
 
 
@@ -998,7 +1018,7 @@ async def test_freeze_before_the_claim_prevents_fulfillment(world):
     assert world.service.db.execute("SELECT COUNT(*) FROM fulfillments").fetchone()[0] == 0
     # Tokens are revoked by the freeze: no new purchase, status or result.
     assert (await buy_error(world, world.alice, "p-2")).code == "unauthorized"
-    assert world.auth.store.purchase_limits(world.grant["grant_id"])["committed_subunits"] == 0
+    assert check_totals(world.auth.store, world.grant["grant_id"])["committed_subunits"] == 0
     assert_consistent(world)
 
 
@@ -1076,13 +1096,14 @@ async def test_concurrent_duplicates_fulfill_and_charge_once(world):
     assert_consistent(world)
 
 
-async def test_concurrent_purchases_respect_limit_and_funds(world):
+async def test_concurrent_purchases_respect_wallet_funds(world):
     views = await asyncio.gather(*(buy(world, world.alice, f"p-{i}") for i in range(4)))
     states = sorted(v["state"] for v in views)
-    assert states == ["completed", "completed", "denied", "denied"]  # 2 * PRICE <= 5 UNIT
-    assert world.auth.store.purchase_limits(world.grant["grant_id"])["committed_subunits"] == 2 * PRICE
+    assert states == ["completed"] * 4
+    assert check_totals(world.auth.store, world.grant["grant_id"])["committed_subunits"] == 4 * PRICE
+    assert bal(world, "wallet-a")[0] == 10 * UNIT - 4 * PRICE
 
-    await purchase_grant(world, world.bob, 100 * UNIT)
+    await purchase_grant(world, world.bob)
     results = await asyncio.gather(
         *(buy(world, world.bob, f"b-{i}") for i in range(3)), return_exceptions=True,
     )
@@ -1103,7 +1124,7 @@ async def test_other_accounts_learn_nothing(world):
     for name in ("purchase_status", "purchase_result", "purchase_cancel"):
         assert (await verb_error(world, name, bob, "p-1")).code == "not_found"
     # Paying from someone else's wallet looks like an unknown wallet.
-    await purchase_grant(world, bob, UNIT * 3)
+    await purchase_grant(world, bob)
     assert (await buy_error(world, bob, "b-1", source="wallet-a")).code == "not_found"
     rows = world.auth.store.db.execute(
         "SELECT event_type, payload FROM audit_outbox WHERE event_type LIKE 'auth.purchase_%' "
@@ -1150,19 +1171,13 @@ async def test_purchase_records_are_immutable(world):
     assert_consistent(world)
 
 
-def test_version_3_balance_database_gains_purchases(tmp_path):
+def test_purchase_tables_and_ledger_survive_restart(tmp_path):
     path = tmp_path / "balance.db"
     store = BalanceStore(path)
     store.define_asset(ADMIN, ASSET)
     store.open_account(ADMIN, "wallet-x", asset_code=ASSET, owner_ref="someone")
     store.issue(FUNDER, "fund-x", asset_code=ASSET, amount=UNIT,
                 to_account_id="wallet-x", funding_ref="funding-x")
-    with transaction(store.db) as conn:
-        for table in METERED_TABLES:
-            conn.execute(f"DROP TABLE {table}")  # version 5
-        for table in ("purchase_reconcile_cursor", "purchase_requests", "purchase_offers"):
-            conn.execute(f"DROP TABLE {table}")
-        conn.execute("PRAGMA user_version = 3")
     before = [tuple(r) for r in store.db.execute("SELECT * FROM operations ORDER BY seq")]
     store.close()
 
@@ -1180,28 +1195,22 @@ def test_version_3_balance_database_gains_purchases(tmp_path):
     BalanceStore.open_read_only(path).close()
 
 
-def test_migration_is_all_or_nothing(tmp_path):
+def test_fresh_balance_initialization_is_all_or_nothing(tmp_path, monkeypatch):
+    from services.balance_service import store as module
+
     path = tmp_path / "balance.db"
-    store = BalanceStore(path)
-    store.define_asset(ADMIN, ASSET)
-    with transaction(store.db) as conn:
-        for table in METERED_TABLES:
-            conn.execute(f"DROP TABLE {table}")  # version 5
-        conn.execute("DROP TABLE purchase_reconcile_cursor")
-        conn.execute("DROP TABLE purchase_requests")
-        # purchase_offers is left in place: creating it again must fail and
-        # roll the whole migration back.
-        conn.execute("PRAGMA user_version = 3")
-    store.close()
+    monkeypatch.setattr(module, "EXTERNAL_SCHEMA_STATEMENTS",
+                        module.EXTERNAL_SCHEMA_STATEMENTS + ("invalid statement",))
     with pytest.raises(sqlite3.OperationalError):
         BalanceStore(path)
     probe = sqlite3.connect(path)
     try:
-        assert probe.execute("PRAGMA user_version").fetchone()[0] == 3
-        names = {r[0] for r in probe.execute("SELECT name FROM sqlite_master")}
-        assert "purchase_requests" not in names and "purchase_reconcile_cursor" not in names
+        assert probe.execute("PRAGMA user_version").fetchone()[0] == 0
+        assert probe.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()[0] == 0
     finally:
         probe.close()
+    monkeypatch.undo()
+    BalanceStore(path).close()
 
 
 def test_purchase_digest_binds_every_field_and_differs_from_transfers():
@@ -1261,7 +1270,7 @@ async def test_legacy_usd_path_never_uses_transfer_or_purchase_grants(world):
     # transfer-capability grant with a legacy USD ceiling (another path).
     transfer_grant = await world.auth.create_grant(ctx(world.cfg, Role.DASH), {
         "capability": BALANCE_TRANSFER_CAPABILITY, "account_id": alice.account_id,
-        "asset_code": ASSET, "max_total_subunits": UNIT, "max_invocations": 1,
+        "asset_code": ASSET, "max_invocations": 1,
     })
     store.create_grant(capability=BALANCE_TRANSFER_CAPABILITY, scope={},
                        created_by="OWNER", account_id=alice.account_id, max_spend_usd=100.0)
@@ -1301,8 +1310,11 @@ async def test_legacy_usd_path_never_uses_transfer_or_purchase_grants(world):
     })
     assert view["state"] == "completed"
     limits = store.transfer_limits(transfer_grant["grant_id"])
-    assert (limits["invocations_used"], limits["committed_subunits"]) == (1, 1)
-    assert store.purchase_limits(world.grant["grant_id"])["invocations_used"] == 0
+    assert limits["invocations_used"] == 1
+    assert store.db.execute("SELECT amount FROM transfer_authorizations "
+                            "WHERE grant_id=? AND state='completed'",
+                            (transfer_grant["grant_id"],)).fetchone()[0] == 1
+    assert check_totals(store, world.grant["grant_id"])["invocations_used"] == 0
 
     # Unrelated legacy behaviour is unchanged: a USD grant of another
     # capability is still selected, counted and consumed.
@@ -1380,7 +1392,7 @@ async def test_malformed_or_uncorrelated_failure_is_never_released(world, rewrit
     _assert_still_claimed(world)
     assert bal(world, "wallet-a") == (10 * UNIT, PRICE, 10 * UNIT - PRICE)
     assert _ops(world, "capture", "void") == 0
-    assert world.auth.store.purchase_limits(world.grant["grant_id"])["committed_subunits"] == PRICE
+    assert check_totals(world.auth.store, world.grant["grant_id"])["committed_subunits"] == PRICE
     assert_consistent(world)
 
     assert (await world.purchases.reconcile())["resolved"] == 1
@@ -1582,8 +1594,7 @@ async def test_purchase_over_real_sockets_in_development(config, tmp_path):
             execution_id=execution, bound_ip=IP,
         ))["token"]
         await rpc.call("create_grant", capability=BALANCE_PURCHASE_CAPABILITY,
-                       account_id=account, asset_code=ASSET, service_id=SVC,
-                       max_total_subunits=5 * UNIT)
+                       account_id=account, asset_code=ASSET, service_id=SVC)
         store.define_asset(ADMIN, ASSET)
         store.open_account(ADMIN, "wallet-p", asset_code=ASSET, owner_ref=account)
         store.open_account(ADMIN, "svc-revenue", asset_code=ASSET, owner_ref=SVC, kind="system")
@@ -1618,3 +1629,15 @@ async def test_purchase_over_real_sockets_in_development(config, tmp_path):
         service.close()
         await auth_server.stop()
         auth.store.db.close()
+
+def check_totals(store, grant_id):
+    # Test-only aggregation of original authorization facts. No Auth budget.
+    fields = store.purchase_limits(grant_id)
+    if fields is None:
+        return None
+    rows = store.db.execute("SELECT * FROM purchase_authorizations WHERE grant_id=?", (grant_id,))
+    fields["committed_subunits"] = sum(
+        row["amount"]
+        for row in rows if row["state"] in ("reserved", "claimed", "completed", "settled")
+    )
+    return fields

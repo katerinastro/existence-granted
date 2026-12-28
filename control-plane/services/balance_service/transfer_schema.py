@@ -103,8 +103,8 @@ TRANSFER_SCHEMA_STATEMENTS: tuple[str, ...] = (
 )
 
 #: Schema version 3: where the last bounded reconciliation pass stopped.
-#: One row at most. It holds only the ordering key of an unresolved request
-#: (created_at, account_id, request_id), no amount or state, and decides
+#: One row at most. It holds the position and the last request rowid
+#: admitted to this round, no amount or state, and decides
 #: nothing about money: it only makes successive passes rotate through all
 #: unresolved requests instead of re-reading the oldest ones (transfers.py,
 #: `reconcile`).
@@ -115,7 +115,8 @@ RECONCILE_SCHEMA_STATEMENTS: tuple[str, ...] = (
         created_at TEXT NOT NULL,
         account_id TEXT NOT NULL,
         request_id TEXT NOT NULL,
-        updated_at TEXT NOT NULL
+        updated_at TEXT NOT NULL,
+        round_end  INTEGER NOT NULL DEFAULT 0 CHECK (round_end >= 0)
     )
     """,
 )

@@ -25,7 +25,8 @@ SCHEMA_STATEMENTS = (
         resource_id TEXT NOT NULL,
         created_at TEXT NOT NULL,
         status TEXT NOT NULL,
-        last_seen_at TEXT
+        last_seen_at TEXT,
+        credentials_blocked INTEGER NOT NULL DEFAULT 0 CHECK (credentials_blocked IN (0, 1))
     )
     """,
     """

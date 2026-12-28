@@ -32,6 +32,12 @@ Metering contract (service side)
   answer only if both equal what it computes from its own record.
 * The action outcome is NOT cost evidence: a failed action may have
   consumed resources, and a successful one may report zero cost.
+* Store identity: the durable store has a stable identity
+  (`metering_store_identity`, created with it, never changed;
+  `recovery_owner`). Balance binds the service id to that store and records
+  it with every dispatch; only this store is then asked about its
+  dispatches. Reopening the same file is the same store; a copy carries
+  the identity, and running copies side by side is not supported.
 
 Durable records (enforced by triggers, not only by this code): a dispatch is
 created only as `running` or `not_dispatched`; only `running` may change,
@@ -52,6 +58,8 @@ from __future__ import annotations
 
 import secrets
 import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -62,6 +70,8 @@ from common.metered_intent import (
     dispatch_digest,
 )
 from common.sockrpc import RpcError
+from services.evidence_changes import install_changes, pending_notices
+from services.balance_service.external_schema import _no_replace
 
 __all__ = ["DISPATCH_FIELDS", "SCHEMA", "SyntheticMeteringService"]
 
@@ -148,6 +158,32 @@ SCHEMA = (
     CREATE TRIGGER IF NOT EXISTS statements_no_delete BEFORE DELETE ON statements
     BEGIN SELECT RAISE(ABORT, 'statements cannot be deleted'); END
     """,
+    # This store's stable identity (`recovery_owner`): created once with the
+    # store, never changed or removed. Reopening the store is the same owner.
+    """
+    CREATE TABLE IF NOT EXISTS metering_store_identity (
+        singleton  INTEGER PRIMARY KEY CHECK (singleton = 1),
+        store_id   TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS metering_store_identity_no_update
+    BEFORE UPDATE ON metering_store_identity
+    BEGIN SELECT RAISE(ABORT, 'a metering store identity is never changed'); END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS metering_store_identity_no_delete
+    BEFORE DELETE ON metering_store_identity
+    BEGIN SELECT RAISE(ABORT, 'a metering store identity is never removed'); END
+    """,
+    # Nor replaced: SQLite's REPLACE would delete it without its delete
+    # guard (Balance's rule, external_schema `_no_replace`).
+    *_no_replace("dispatches", "dispatch_id = NEW.dispatch_id"),
+    *_no_replace("statements", "statement_id = NEW.statement_id "
+                 "OR (dispatch_id = NEW.dispatch_id AND seq = NEW.seq) "
+                 "OR (NEW.kind = 'final' AND kind = 'final' AND dispatch_id = NEW.dispatch_id)"),
+    *_no_replace("metering_store_identity", "singleton = NEW.singleton"),
 )
 
 
@@ -176,9 +212,32 @@ class SyntheticMeteringService:
         with transaction(self.db) as conn:
             for statement in SCHEMA:
                 conn.execute(statement)
+            install_changes(conn, "statements", "kind")
+            conn.execute(
+                "INSERT INTO metering_store_identity (singleton, store_id, created_at) "
+                "SELECT 1, ?, ? WHERE NOT EXISTS "
+                "(SELECT 1 FROM metering_store_identity WHERE singleton = 1)",
+                (f"mts_{secrets.token_hex(16)}", utc_now()),
+            )
+            #: This store's identity (see `recovery_owner`).
+            self.store_id: str = conn.execute(
+                "SELECT store_id FROM metering_store_identity WHERE singleton = 1"
+            ).fetchone()["store_id"]
 
     def close(self) -> None:
         self.db.close()
+
+    def evidence_notices(self) -> list[tuple]:
+        """Diagnostics only: the durable notices of later statements
+        (services/evidence_changes.py). Nothing consumes them."""
+        return pending_notices(self.db)
+
+    def recovery_owner(self) -> str:
+        """Balance's store identity (MeteringService.recovery_owner): this
+        durable store's stable identity. Per Balance store, one store serves
+        a service id; every dispatch records the store it was sent to, and
+        only that store is asked about it."""
+        return self.store_id
 
     def _fault(self, verb: str) -> str | None:
         pending = self.faults.get(verb) or []
@@ -205,6 +264,32 @@ class SyntheticMeteringService:
             )
         ]
         return {"outcome": "final", "statements": statements, **bound}
+
+    @contextmanager
+    def guard_usage_evidence(self, dispatch_ref: str, final: dict[str, Any]
+                             ) -> Iterator[list[dict[str, Any]] | None]:
+        """Keep the local statement snapshot stable until Balance commits."""
+        with transaction(self.db):
+            row = self._row(dispatch_ref)
+            statements = self._answer(row).get("statements") if row is not None else None
+            yield statements if statements and statements[0] == final else None
+
+    @contextmanager
+    def guard_stored_dispatch(self, dispatch_ref: str, digest: str) -> Iterator[dict[str, Any] | None]:
+        """Keep the stored outcome and all its statements stable until Balance commits."""
+        with transaction(self.db):
+            row = self._row(dispatch_ref)
+            yield self._answer(row) if row is not None and row["dispatch_digest"] == digest else None
+
+    @contextmanager
+    def guard_not_dispatched(self, dispatch_ref: str, digest: str, reason: str) -> Iterator[bool]:
+        """Keep the durable refusal and absence of usage stable through the void."""
+        with transaction(self.db) as conn:
+            row = self._row(dispatch_ref)
+            yield (row is not None
+                   and (row["state"], row["dispatch_digest"], row["reason"]) == ("not_dispatched", digest, reason)
+                   and conn.execute("SELECT 1 FROM statements WHERE dispatch_id = ? LIMIT 1",
+                                    (dispatch_ref,)).fetchone() is None)
 
     @staticmethod
     def _check_shape(d: Any) -> None:

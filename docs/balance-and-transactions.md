@@ -1,14 +1,70 @@
+## Approved offline development scope for issue #63 (2026-12-24)
+
+This owner-approved amendment supersedes the December 23 automatic settled-evidence
+review requirement and any requirement to use review_changes for amendments.
+Earlier descriptions of automatic processing below are historical for this scope.
+For already settled requests, retain discrepancies and evidence for explicit
+review_evidence(dispatch_id). There is no automatic background review or replacement
+scheduler. Existing notices must remain visible and recoverable without destructive
+migration. Continue pending settlement recovery and all initial settlement checks.
+Preserve authentication, authorization, attribution, immutable charges, deduplication,
+audit, incident handling, bounded recovery and safe refusal on uncertain identity.
+Independent acceptance remains pending. Offline fixtures only.
+This decision grants no release, deployment, paid use or production authorization.
+
 # Balance & Transactions (Phase 1: local store)
 
-**Status: Phase 1 store, plus opt-in Trusted Log delivery,
-opt-in read-only account reads, an opt-in internal
-account-to-account transfer bound to Account & Authority
-identity, permission and limits, and an opt-in fixed-price
-purchase from a trusted internal service (synthetic
-integration only), awaiting test run and owner review
-(December 16, 2026).** Not integrated with the Gateway. Not
-production-ready. Not deployed. Nothing enables or starts
-the transfer or purchase interfaces.
+**Development candidate.** Internal transfers, fixed-price purchases and
+metered work are opt-in. The Gateway integration uses a synthetic provider.
+Review, real-provider controls and deployment are separate steps.
+
+### Database initialization
+
+Create new Auth and Balance databases directly in their current format.
+Each service commits its own schema and version together. An interrupted
+creation can retry on an empty database. Reopening a current store preserves
+its history, holds, authorizations, freeze state and outbox. Missing Auth
+state is an error. It cannot reset the account system to active.
+
+Version 7 alone does not establish compatibility. Both services also check
+required fields. Old numbered formats and nonempty unversioned stores
+require operator inspection. There is no automatic conversion, database
+reset or support for mixed-version writers. Keep historical evidence and
+pending work intact. Readers and writers must use the same release.
+
+### Paying from an account's own wallet
+
+A transfer moves units once. Sending 20 to an account with 5 available
+lets the recipient use 25 for permitted actions. A transfer confers no
+permissions. The sender cannot control or reclaim the transferred units
+through a grant. The recipient cannot spend from the sender's wallet.
+
+Auth binds a permission to an account, action, asset and applicable
+service. It checks the execution, expiry, revocation, freeze and optional
+invocation count. Balance checks the payer and available funds, including
+holds from every execution. It rechecks inside the hold transaction.
+Only Balance posts money. Auth retains the exact intent and outcome for
+retries and audit. External USD controls are separate.
+
+The Auth `grants` RPC lists wallet permissions with the same binding
+check used to select them. It returns `asset_code` for all three actions
+and `service_id` for purchases and metered work. The free-form `scope`
+does not supply these values. Old grants without an effective wallet
+permission remain in the audit history and are omitted from this list.
+A listing does not authorize an action or guarantee available funds.
+
+**Switching development stores.** Stop all old writers before switching.
+Use one Auth version throughout. Creating the new `wallet_permissions`
+table and its guards is transactional and restartable. Existing capped
+grants have no row there. They cannot authorize new actions or new
+claims. Requests already claimed must finish or reconcile under the
+original intent. For earlier reservations the normal claim check refuses
+the missing permission and Balance voids the hold on confirmed denial.
+A new grant cannot replace a pending request's original grant.
+Keep old history intact. Explicitly reissue permissions after checking
+the scope. Supplying `max_total_subunits` now fails, even for zero.
+The three wallet grants remain nondelegatable. Other capabilities keep
+their independent delegation rules.
 
 Code: `control-plane/services/balance_service/`.
 Tests: `tests/test_balance_store.py`,
@@ -140,8 +196,8 @@ Python integers, and checks:
   outcomes, status and review flag; a credited receipt has
   exactly one matching `external_income` issuance whose
   amount is its confirmed net amount converted exactly under
-  its mapping; no operation written after the version 7
-  migration uses the external-income reservation without a
+  its mapping; no operation above the stored reservation
+  floor uses the external-income reservation without a
   credited receipt (operations legal under version 6 are not
   flagged); each observation (recorded or held) has exactly
   its event, and no external event is orphaned.
@@ -423,7 +479,7 @@ in the repository starts it. Auth's half is in
 **Who decides what.**
 
 - Account & Authority decides identity, permission and
-  limits. The caller presents a `balance_transfer` token
+  invocation limits. The caller presents a `balance_transfer` token
   (prefix `cpbtx_`, owner-issued, bound to an account and
   execution, never minted by token refresh). A
   `balance_read` token is never accepted. Only the
@@ -439,13 +495,9 @@ in the repository starts it. Auth's half is in
 
 **Permission and limits.** The owner creates a transfer
 grant with `create_grant` (`capability: balance_transfer`,
-`account_id`, `asset_code`, `max_total_subunits`, optional
+`account_id`, `asset_code`, optional
 `max_invocations` and `expires_in_days`).
 
-- `max_total_subunits` is required: an exact integer of
-  subunits of that one asset, the most the grant may ever
-  authorize. Reserved, claimed and completed transfers
-  count; denied and cancelled ones do not.
 - A USD ceiling (`max_spend_usd`), delegation
   (`delegatable`, `delegate_grant`) and a non-empty scope
   are refused when the grant is created. A transfer grant
@@ -515,8 +567,7 @@ two drivers of one request (a resubmission and
 `reconcile()`, say) and delayed replies always see one
 answer, and Auth cannot create a reservation for a request
 Balance has already released on a denial: such a
-reservation would never be resolved and would count against
-the grant forever. The paying account uses a new request id
+reservation would never be resolved. The paying account uses a new request id
 to try again. As defence in depth, if Auth nevertheless
 answers `reserved` for a record Balance has already
 released without a hold (an Auth from before this change),
@@ -544,17 +595,16 @@ it was.
   authorize a new one.
 - `reconcile(limit=...)` is bounded (at most `limit`
   requests per pass) and fair. Passes rotate through all
-  unresolved requests in a fixed order (`created_at`,
-  account, request id): each pass resumes after the last
-  request the previous pass selected and wraps around to
-  the start. The position is stored in
-  `transfer_reconcile_cursor` (one row: that ordering key,
-  no amount or state), so a restart does not send the next
-  pass back to the oldest requests. Requests that stay
-  unresolved (Auth unreachable for them, or kept for
-  review) therefore cannot keep newer ones from being
-  examined: with N unresolved requests, each is examined in
-  every ceil(N / limit) consecutive passes. The cursor
+  unresolved requests in insertion order, even when timestamps
+  tie or go backwards. Each round includes only requests
+  inserted by its start. The cursor and the insertion boundary
+  survive restarts in one row of `transfer_reconcile_cursor`.
+  Even if new requests keep arriving, the current round ends
+  and earlier unresolved requests get another turn. For a fixed
+  set of N unresolved requests, a round starting with that set
+  visits them all in at most ceil(N / limit) full passes.
+  A pass can finish one round and start the next
+  without selecting a request twice. The cursor
   moves before the batch is driven, so a request that
   makes a pass fail cannot pin later passes on itself. The
   cursor decides nothing about money.
@@ -628,25 +678,10 @@ named and exclusive, as for reads. The coordinator needs a
 writable store connection; the read interface keeps its
 read-only one.
 
-**Schema.** Balance schema version 2 adds
-`transfer_requests` (migrated additively from version 1);
-version 3 adds `transfer_reconcile_cursor` (migrated
-additively from version 1 or 2; no existing row changes);
-version 4 adds the purchase tables (see "Fixed-price
-purchases").
-Older code refuses to open a newer version, so the
-writable store and any read-only reader must run the same
-code. Auth adds `transfer_grant_limits` and
-`transfer_authorizations` with `CREATE TABLE IF NOT
-EXISTS`; its schema version (7) is unchanged. A
-`transfer_authorizations` table created before initial
-denials were recorded (its CHECK required a grant on every
-non-tombstone row) is rebuilt in place when Auth opens the
-database: in one transaction, every row is copied
-unchanged and in order, the row count is checked, and the
-guards (triggers, index) are recreated; any failure rolls
-the whole rebuild back. Reservations, claims and
-completions still require a grant.
+**Schema.** Balance creates the transfer requests and reconciliation cursor
+together. Auth checks the transfer authorization layout before using it.
+The earlier layout that cannot record initial denials is refused without
+rewriting reservations. Reservations, claims and completions require a grant.
 
 **Limits of this step and remaining gates.**
 
@@ -687,7 +722,7 @@ synthetic service is `services/synthetic_service/`.
 
 **Who decides what.**
 
-- Auth decides identity, permission and limits: a
+- Auth decides identity, permission and invocation limits: a
   `balance_purchase` token (prefix `cpbpu_`, owner-issued,
   never minted by refresh) names the account and execution.
   Read and transfer tokens are never accepted, and a
@@ -729,7 +764,7 @@ anything changed is `conflict`. The fulfillment reference
 bound to the intent and stable across retries and restarts.
 
 **Separation from transfers.** There is a separate
-capability, grant type and limit table, separate Auth and
+capability and grant type, separate Auth and
 Balance request tables, and separate Auth verbs and events.
 The ledger request ids have their own namespace
 (`purchase:<id>:hold|capture|void` vs `transfer:...`), and
@@ -747,7 +782,7 @@ transaction:
 | 3 | Balance | Hold the price for the beneficiary (`held`). |
 | 4 | Auth `purchase_claim` | **The authorization ordering point.** Single-use. Re-checks freeze, the reserving token and binding, and the grant. → `claimed`, or `denied` (hold voided). Fulfillment may only begin after this. |
 | 5 | Service `fulfill` | Idempotent per fulfillment reference. Only a well-formed answer naming this purchase's `fulfillment_id` and `order_digest` is applied. A confirmed success with a durably stored result is applied by capturing the whole hold (`completed`, charged). A confirmed failure is applied by voiding the hold (`failed`, not charged). Anything else changes nothing. |
-| 6 | Auth `purchase_complete` / `purchase_release` | Bookkeeping: the price stays counted (charged), or is released from the grant (not charged). |
+| 6 | Auth `purchase_complete` / `purchase_release` | Record whether Balance captured or voided the hold. |
 
 **Fulfillment contract.** Service side, implemented by the
 synthetic service:
@@ -811,22 +846,19 @@ own record, asking again never re-runs work.
 **Release semantics.**
 
 - Before the claim (`denied` or `cancelled`), the hold is
-  voided after Auth durably answered. The reservation stops
-  counting against the grant, and an invocation is consumed
+  voided after Auth durably answered. An invocation is consumed
   only if a reservation was made.
 - After the claim, a confirmed failure leads to `failed`:
   the hold is voided first (Balance's own decision, on the
   service's durable evidence), then Auth `purchase_release`
-  frees the price from the grant. If that Auth call is lost,
+  records the release. If that Auth call is lost,
   the funds are already free and `reconcile()` repeats the
   release. This is distinct from transfers, where a claim
   always completes.
 - A charged purchase is never released, and a released one
   is never charged. Auth answers `conflict` to either.
-- **Monetary vs invocation limits.** `max_total_subunits`
-  counts reserved, claimed and charged prices.
-  `max_invocations` counts reservations and is never given
-  back.
+- `max_invocations` counts reservations. Cancelled or released requests
+  still consume their invocation.
 
 **Freeze and revocation.** A freeze, or a revocation of the
 grant, the execution or the token, committed before the
@@ -883,7 +915,8 @@ capture, void, result reference) once, and refuse deletion.
 
 **Recovery.** `reconcile(limit=...)` drives every unresolved
 purchase from durable state, with a durable rotating cursor
-(`purchase_reconcile_cursor`), exactly as for transfers. It
+(`purchase_reconcile_cursor`). Purchases use the same insertion
+order and round boundary rule as transfers. Recovery
 needs no token: Auth re-checks the stored reservation's
 credential at the claim, so recovery never authorizes anew,
 and the service answers from its own record, so recovery
@@ -907,14 +940,9 @@ rules are the same as for transfers. The shipped
 `control_plane.yaml` does not enable purchases, and no token
 or grant is issued automatically.
 
-**Schema.** Balance schema version 4 adds `purchase_offers`,
-`purchase_requests` and `purchase_reconcile_cursor`. It is
-migrated additively from versions 1 to 3, in one transaction
-with the version change: if any statement fails, nothing is
-created and the version stays as it was. Older code refuses
-to open version 4. Auth adds `purchase_grant_limits` and
-`purchase_authorizations` with `CREATE TABLE IF NOT EXISTS`;
-its schema version (7) is unchanged.
+**Schema.** Balance creates purchase offers, requests and the reconciliation
+cursor together. Auth stores purchase authorizations separately from wallet
+permissions.
 
 **Limits of this step and remaining gates.**
 
@@ -975,10 +1003,10 @@ service's usage evidence decides the charge.
 
 **Who decides what.**
 
-- Auth: identity, permission and limits. A
+- Auth: identity, permission and invocation limits. A
   `balance_metered` token (prefix `cpbmt_`) and a metered
-  grant for this asset **and service** with room for the
-  authorized **maximum** (see Account & Authority). Read,
+  grant for this asset **and service** with an available
+  invocation (see Account & Authority). Read,
   transfer and purchase tokens and grants, and the legacy
   USD reservation path, never authorize metered work.
 - Balance: funds. The paying wallet must be the account's
@@ -1016,13 +1044,13 @@ request ids are `metered:<id>:hold|capture|void`, category
 | Step | Where | Effect |
 |---|---|---|
 | 1 | Balance | Record the intent (`reserving`) after the wallet, funds and gate pre-checks. |
-| 2 | Auth `metered_reserve` | Authority for the maximum, before any hold. → `reserved` or `denied`. |
+| 2 | Auth `metered_reserve` | Reserve an invocation bound to the quote before any hold. → `reserved` or `denied`. |
 | 3 | Balance | Hold the maximum for the beneficiary (`held`). |
 | 4 | Auth `metered_claim` | **The ordering point.** Single use; re-checks freeze, token binding and grant. → `claimed`, or `denied` (hold voided). |
 | 5 | Balance + service | In ONE transaction: gate check and `claimed` → `dispatching`. Only then is `dispatch` called, **once**. Later attempts only call `status`. A closed gate instead settles at zero (not dispatched). |
 | 6a | Balance | Evidence first: commit verified overrun evidence (the `overrun` incident with its **proposed** charge) and any additional or conflicting statements, with their outbox events. The service's gate is closed from here on. |
 | 6b | Balance | Then, in one transaction: the capture or void, the **committed** charge on the overrun incident, and `dispatching` → `settled`. If it fails, 6a stays and `reconcile()` retries 6b from the persisted evidence. |
-| 7 | Auth `metered_settle` | Records the exact charge; the rest of the maximum is released from the grant. |
+| 7 | Auth `metered_settle` | Record the charge determined by Balance. |
 
 **Outcomes.**
 
@@ -1111,9 +1139,109 @@ or provider follow-up, is a separate explicit act. Payers
 cannot read or resolve incidents; `list_incidents` needs the
 `correct` or `system` capability.
 
-**Late and conflicting evidence.** `review_evidence(limit)`
-re-reads the service's answer for settled activity in
-bounded, rotating batches (own durable cursor). Cost
+**Late and conflicting evidence (issue #63 scope).** Balance no longer
+reviews settled receipts automatically or in the background. Additional
+or conflicting evidence that arrives after settlement is kept at its
+source and recorded only by an operator-directed named audit,
+`review_evidence(dispatch_id)` (below). Under this offline scope a late
+discrepancy may therefore stay without a Balance incident until an
+operator audits that dispatch; this is not approved for paid inference
+or production.
+
+The Gateway and synthetic metering store still save a durable notice
+(`evidence_pending`, one row per dispatch naming its latest statement)
+in the transaction that appends a non-final statement, and on first
+installation only for existing amendments. The notices are retained
+unchanged as visible diagnostics of post-settlement discrepancies: each
+store lists them with `evidence_notices()` (read-only, oldest first), and
+the Gateway logs a critical line naming the dispatch to audit. Nothing
+consumes, acknowledges, reorders or deletes them, neither a named audit
+nor recovery; existing rows of older stores stay as they are (no
+migration). A duplicate statement adds no notice. There is no wakeup,
+reader, reader lock, review queue or `changes|` review turn; existing
+`changes|` rows in `metered_reconcile_turn` are left untouched and
+unused.
+
+The Balance recovery task only reconciles pending work
+(`reconcile(limit=100)` each `RECOVERY_INTERVAL`); a failing pass is
+logged and retried at the next tick. Delayed initial completion is
+settled there as before, with every initial-settlement check against
+overrun or conflicting evidence.
+
+The trusted service registration fixes the service instance, its declared
+durable owner, its actual source (the instance itself, or the source a
+forwarding instance names in `bound_source`) and that source's opened
+store connection at construction. The actual source must hold a valid
+local store identity equal to the declared owner and the durable service
+claim, or construction is refused before anything is claimed. No change
+notification interface is required. The forwarding connection is not
+rediscovered during operations. The binding (`bound_source` is still the
+registered source), the actual source's stable store identity and store
+connection, the durable service claim, the receipt's dispatcher and
+request binding, and the financial and review-block checks are still
+revalidated for protected dispatch, capture and evidence review before
+and after each awaited call and in transactional rereads. A registered
+dispatch check remains required if its accessor fails. Recovery defers
+the affected work and continues serving other eligible services. At
+registration an unreadable forwarding reference can be read up to
+three times. A reference to a different store never authorizes a retry.
+
+Queue selection checks request binding for settled work too. A negative
+binding defers that selection. Reporting an already committed settlement
+to Auth has a separate proof. Before asking Auth and before marking the
+receipt finalized, Balance checks the current receipt, service ownership,
+dispatcher or pre-dispatch provenance, and absence of a review block.
+The Auth reply must match the reservation, operation and exact amount.
+This step reports the existing operation. It neither calls the provider
+for new usage nor captures funds again. A lost reply leaves the same
+receipt pending for an idempotent retry.
+
+Within one protected use, an unreadable binding or identity read is
+read again immediately, up to `IDENTITY_READS` (3) fresh reads per
+part, with no await in between and nothing cached across uses. A read
+that names another source, store or connection is refused at once
+(critical log "names another source or store"). Each unreadable read is
+logged ("unverifiable at this use"); if every read is unreadable the use
+is refused safely, nothing is asked, charged or recorded, and holds,
+dispatchers and evidence are kept for retry. Progress is therefore
+assured when runs of consecutive unreadable reads are shorter than
+`IDENTITY_READS`; longer or persistent outages stay safe and visible but
+progress is not promised. A live instance must not redirect dispatch or
+status to a different store. Change the service registration by stopping
+the coordinator and creating a new one with explicitly verified
+connections. A replaced, unverified registration is refused, rather than
+adopted during a recovery pass.
+
+The 2026-12-23 single-reader operating scope (reader lock file, queue
+ownership, handoff and fair review turns) is superseded with the
+automatic review it served; the lock file is no longer created or used.
+An instance replaced without registration, or an actual source whose
+identity or binding cannot be verified, is not served: the named audit
+reports it `blocked` or `unavailable`, recovery logs it, and pending
+evidence, notices and holds are kept. A valid replacement requires
+fresh construction.
+
+**Named audit.** `review_evidence(dispatch_id)` is the only review of
+settled evidence. It checks ownership, binding, dispatch and evidence
+again, records each differing statement once (replay after an
+interruption keeps one incident and one audit event), and the existing
+incident gate applies. A silent change in a status answer is found only
+by such an audit. The internal dispatch ID is required. There is no
+batch or limit option and no public RPC. An unknown ID, an unsettled request or a
+request settled before dispatch (with valid pre-dispatch provenance)
+returns `not_found`. A receipt flagged as settled before dispatch whose
+own history contradicts that provenance (a dispatcher row, or a review
+block recorded for it) reports `blocked` for the owner decision. A named check
+does not consume any pending notification.
+
+The manual check reports `blocked` when the service registration
+cannot be used and `unavailable` when the binding or answer cannot
+be verified. Neither result counts as a clean check. Any answer is
+recorded only from the store the dispatch is recorded to
+(request binding establishes nothing); from any other store
+it is "unavailable" and records nothing. A dispatch recorded
+without a store, or with none recorded, is never reviewed
+(see the supported boundary below). Cost
 evidence is identified by its **content**: the statement
 bound to its dispatch (`evidence_digest`), not just its
 statement id. Each statement that differs from the
@@ -1222,6 +1350,202 @@ incident).
 
 **Recovery.** `reconcile(limit=...)` drives unresolved
 activity from durable state with a durable rotating cursor.
+Both entry points resume an accepted cancellation through Balance
+and Auth, even if the Gateway never bound the request. The normal
+ownership and dispatch checks still apply. A cancellation never
+authorizes a provider call or releases a hold on a timeout.
+The whole call shares one `limit`. Each registered service has
+a turn scoped to its store and, for inference, its execution
+configuration. Work outside the local registry shares one durable
+turn per Balance database. Changing the registry changes eligibility
+while preserving that turn and its position. The durable order
+in `metered_reconcile_turn` survives restarts. New services join
+the tail. Each group saves its own insertion-order
+position, round end and revision in `metered_recovery_progress`.
+Selection stops when the group fills its quota or exhausts its scan
+budget. For each group with a selection check, the probe allowance
+per rotation is four times that group's allocated quota. Only examined
+records consume the call's shared drive limit. With two rejecting groups
+and `limit=1`, each can use four probes, for eight probes and zero
+driven records. Freezing a round reads index bounds only. Each selection probe
+uses one slot, including refusals. A transient read failure allows one
+fresh probe of the same candidate within that budget. If the first read
+used the last slot and failed transiently, the cursor leaves that record
+for the next turn. A definite refusal ends the check immediately. Execution rechecks authority, the fixed source's store identity and durable
+ownership at each protected step. No database transaction spans a provider call.
+
+**One owning store per service.** Every metering service
+instance names its durable store (`recovery_owner`: an
+inference Gateway database, or a metering service's own
+store); one that names none, or whose identity cannot be
+read, is refused at construction and never served. Store
+identity is separate from request binding (`binds_dispatch`)
+and provider capability (`executes_dispatch`), which stay
+optional. Per Balance store, each service id is owned by
+exactly one store for new work, whatever kind of instance
+serves it (`metered_service_owners`, claimed by the first
+coordinator that registers it, never reassigned). A
+coordinator whose instance names another store is refused
+at construction with nothing written; concurrent setups
+serialize on the write lock. Reopening the same store after
+a restart is the same owner. A service id that no store has
+claimed is served by no instance, on any coordinator.
+
+Supported: one logical store per service per Balance store.
+Automatic recovery of incompatible historical configurations
+(for example a Balance store upgraded from a build without
+ownership records, where two Gateway databases served one
+service) is not supported. An unclaimed service id is
+claimed only if every record of it that Balance already
+holds is verifiably the claiming store's. Otherwise the
+coordinator is refused at construction with an owner-action
+error, before anything is claimed, accepted or changed. That
+applies to any record dispatched to another store, to an
+unidentified one, or with no dispatcher recorded (settled or
+not), to any unresolved record not yet dispatched that the
+store does not bind (`binds_dispatch`). A record settled at zero by a closed service gate
+before any dispatch was sent nowhere and is no conflict, but
+only with the provenance recorded on the record in the very
+UPDATE that makes its `claimed -> settled` transition
+(`metered_requests.predispatch_settled`); its `service_gated`
+reason alone proves nothing (a store may answer "not
+dispatched" with any reason), so such records of a build
+that did not record this provenance still need an owner
+decision. The database accepts that provenance only in the
+transition itself (at zero, as not dispatched, with no
+dispatcher recorded): never on insert, never on a record
+still `claimed` (before) or already settled (after), and it
+never changes. Proof and transition commit or roll back as
+one row change. New databases omit both retired tables
+(`metered_predispatch_settlements` and `metered_service_recovery`).
+If either holds any record, Balance refuses a writable open
+pending owner review. Existing empty tables are closed to
+inserts. No historical records are deleted. Records,
+evidence, receipts and holds are kept as
+they are. Nothing is assigned to whichever store opens
+first, migrated or recovered in part: an owner decision.
+Otherwise the claimed work could be left, with its later
+evidence, without a verifiable path to settlement or review.
+The same applies to an id that is already claimed: its
+store's registration, a restart included, is refused the same
+way, before anything changes, while any SETTLED record of the
+id was dispatched to another store, to an unidentified one,
+or with no dispatcher recorded (its later evidence could
+never be reviewed), and no coordinator serves the id while
+such a record exists: this is re-checked from durable state
+at every use, so a coordinator already running stops serving
+the id as soon as one appears (for example, settled by
+another process). The database records such history itself,
+in the transaction that creates it, whichever build or
+process writes it (`metered_review_blocks`: one row per
+settled record and owning store without a verifiable review
+path, written by triggers on settlement, on a claim of the
+id and on a dispatcher recorded after settlement; backfilled
+from existing history on the open that creates it or
+installs any changed guard or indicator trigger, so history
+an earlier candidate wrote without the current guards, such
+as a record inserted already settled, is caught at that
+registration; never changed or removed). Whether a
+dispatcher row existed when its record settled is never
+inferred from timestamps (a clock may move backward, and a
+writer without the guards may write any text): only
+`metered_requests.dispatcher_settled` shows it, set in the
+very UPDATE that makes the `dispatching -> settled`
+transition while that (immutable, one per record) row
+exists. The database accepts it nowhere else (never on
+insert, before or after the transition) and requires it
+there: a settlement without it, by a build that does not
+record it, is refused as a whole (its capture or void rolls
+back with it) and the record stays `dispatching` for
+recovery. A settled record whose dispatcher row lacks it
+(recorded after the settlement without the current guard,
+whatever its timestamp, or settled before this provenance
+existed) is unverifiable history, before and after the id is
+claimed. Unverified records require an owner decision.
+No settlement escapes those triggers: the database
+creates a record only in `reserving` (an insert of an already
+settled record is refused), and accepts a dispatcher only
+for a record that is `dispatching`, under its own dispatch
+id (the transaction of `claimed -> dispatching`). A
+dispatcher is never added after settlement, whether or not
+the id is claimed yet, so a late attribution can never
+establish review authority. Only a zero receipt marked
+`not_dispatched` with pre-dispatch provenance and no dispatcher
+row, dispatch destination or dispatch settlement marker qualifies
+as settled before dispatch. First claim and review use the same rule.
+Registration, every use and review check it with
+one indexed lookup, never a scan of settled history; a full
+read of an id's history happens only when the id is first
+claimed, and of settled history only on the open that
+installs the indicator or a changed guard. This build never creates such a record:
+persisted evidence settles a dispatch only if the store it
+was recorded to owns the id, and, for a claimed id, only on
+a coordinator that serves that store (a recorded dispatcher
+alone establishes no ledger pairing). An unresolved dispatch
+recorded to another store keeps its hold, evidence and
+incident for an owner decision. Likewise, a settlement before
+any dispatch (`claimed -> settled`) is accepted only with its
+pre-dispatch provenance, by every writer: an earlier build's
+settlement without it is refused as a whole and the record
+stays `claimed`.
+
+A store whose metered tables already hold a row below rowid
+1 (an earlier schema accepted explicit nonpositive rowids) is
+refused on open, before anything is written: such a row
+collides with every ordinary insert's replacement guard and is
+never reached by recovery. Moving it is an owner decision.
+
+For Gateway requests, the registered adapter derives an immutable
+`admission_key` from the bound execution terms. Balance checks for
+a smaller or larger key among this service's unsent work with two
+indexed searches in the insertion transaction. No caller supplies
+the key. Unbound requests impose no constraint and authorize no work.
+A writer omitting the new column cannot insert. An existing unsent
+row with an unknown key blocks new bound requests for its service
+until resolved. Never infer compatibility from a quote id alone.
+
+Supported boundary (owner decision of issue 49): later
+evidence of settled work is reviewed, after settlement and
+across restarts, only from the store recorded as its
+dispatcher, while that store owns the id. History whose
+dispatcher is absent, unknown (NULL) or another store (for
+example, delayed usage reported by a hookless runner of an
+earlier build under a recovery-restricted id) has no
+historical review or migration path. It is never reviewed,
+migrated, reassigned or replayed. Registration of the id is
+refused with an owner-action error, and review reports it as
+`blocked`. Every record, hold and piece of evidence is kept
+for an owner decision.
+
+Every dispatch durably names the store it was sent to
+(`metered_dispatch_owners`, committed with `claimed ->
+dispatching`), and only an instance naming that store is
+ever asked about it, by any coordinator, before or after a
+restart or settlement (its later evidence is reviewed the
+same way, exactly once per new statement, without changing
+the charge). That record alone establishes which store ran a
+dispatch: request binding, the current owner of the id and
+the record's age (`metered_ownership_baseline`, kept as
+history) establish nothing. Only the dispatcher's "not
+dispatched" may release the hold, and only its usage
+evidence may settle it. A dispatched record of an earlier
+build whose dispatcher is absent (none recorded) or unknown
+(recorded as an instance that named no store) is kept for
+human review: no store is asked about it, and nothing is
+released, captured, dispatched again or reviewed for it, by
+Gateway or Balance recovery, retries, direct drives or
+review, across restarts. Its hold and all evidence stay
+intact. The need for an owner decision is logged critically
+whenever a drive reaches such a record and whenever a
+coordinator serving its service is constructed. A coordinator never reserves,
+holds or claims a record whose service is not registered
+with it (another coordinator on the same store may serve
+it). Cancellation and reporting an already committed settlement
+to Auth keep their existing checks. Capturing from stored evidence
+requires the registered owner and a verified dispatch binding in
+the same Balance transaction. The database requires the settling
+store to match the service owner. Without that proof the hold,
+incident and evidence stay intact.
 Lost replies, outages and restarts are recovered by asking
 `status`; acknowledgments lost on the way to Auth are
 repeated. `verify_metered()` checks each record against its
@@ -1239,38 +1563,36 @@ registered explicitly (`services={service_id: service}`).
 Production uid rules are those of transfers. The shipped
 `control_plane.yaml` does not enable it.
 
-**Schema.** Balance schema version 5 adds `metered_quotes`,
-`metered_requests`, `metered_incidents` and
-`metered_reconcile_cursor`, migrated additively from
-versions 1 to 4 in one transaction with the version change
-(all or nothing). Older code refuses version 5.
-Version 6 rebuilds `metered_incidents` in place (every row,
-id, dedupe key and resolution kept): it adds
-`statement_id`, `evidence_digest`, `proposed_charge` and
-`charge_operation_id`, unique indexes for identical evidence
-and for one overrun per activity, and triggers that allow
-only the one-time committed charge and `open` → `resolved`.
-Existing overruns get their proposed and committed charge
-from their capture; existing statement incidents get their
-digest; each existing incident gets its outbox event(s).
-All of it commits with the version, or none of it (a
-version-5 row that does not check out refuses the
-migration). Older code refuses version 6. Auth adds
-`metered_grant_limits` and `metered_authorizations` with
-`CREATE TABLE IF NOT EXISTS` in one transaction, as for
-purchases; its schema version (7) is unchanged.
+**Schema.** Balance creates quotes, requests and incidents directly. The
+request format includes the admission key and the evidence of who dispatched
+and settled the request. An incompatible request or incident layout blocks
+opening the store. A missing admission key is never inferred from old work.
+
+Incident evidence includes the statement ID and digest. Unique indexes
+protect against duplicate evidence and multiple overruns for one activity.
+Only a one-time committed charge and resolution of an open incident are
+allowed. Recovery cursors, ownership, review blocks and their guards remain
+in force across restarts. Auth retains metered authorizations separately.
 
 **Limits and remaining gates.**
 
-- Synthetic metering service only, in-process, with a fixed
-  catalog of costs. No provider, price table, currency
-  conversion, inference Gateway integration, or callers of
+- Synthetic metering services only, in-process: one with a
+  fixed catalog of costs, and the Gateway's offline
+  synthetic inference adapter
+  ([Universal Gateway](universal-gateway.md)). No real
+  provider, price table, currency conversion, or callers of
   the legacy USD inference budget are connected.
 - Activity whose cost evidence never arrives keeps its hold
   indefinitely, by design (no timeout release, no hold
-  expiry). Operators must deliver telemetry, run
-  `reconcile()` and `review_evidence()`; nothing schedules
-  them.
+  expiry). Operators must deliver telemetry. Starting the
+  Balance metered RPC server starts one automatic recovery
+  task for pending `reconcile()` only; evidence that changes
+  after settlement is recorded only by a named
+  `review_evidence(dispatch_id)` audit (issue #63 scope).
+  An in-process host without the server calls
+  `start_recovery()` once instead (see
+  [Universal Gateway](universal-gateway.md)). Never run a
+  second recovery lifecycle on the same coordinator.
 - Incidents are durable Balance rows, and their opening and
   resolution are Trusted Log records (two approved
   `balance.*` types, above) once delivery is enabled; until
@@ -1479,16 +1801,11 @@ raw references or digests of them. The recipient agent sees
 only its ordinary credit (receipt id and mapping id in its
 refs).
 
-**Schema.** Balance schema version 7 adds
-`external_sources`, `external_channel_bindings`,
-`external_asset_mappings`, `external_receipts`,
-`external_observations` and `external_held_observations`,
-additively, in one transaction with the version change. It
-also records in `external_reservation_floor` the last
-operation that existed before the external-income names
-became reserved: those operations (legal under version 6)
-stay valid and replayable, and the capture or void of such
-a hold keeps its category. Older code refuses version 7.
+**Schema.** The current ledger includes external sources, channel bindings,
+asset mappings, receipts and observations. New ledgers start with an
+external reservation floor of zero. Existing current-format ledgers retain
+their recorded floor. Operations predating that boundary stay replayable,
+and the capture or void of such a hold keeps its category.
 
 **Limits.**
 

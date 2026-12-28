@@ -236,8 +236,10 @@ class RpcClient:
             response = json.loads(line)
         except asyncio.TimeoutError as exc:
             raise RpcError("timeout", verb) from exc
-        except json.JSONDecodeError as exc:
+        except (ValueError, RecursionError) as exc:
             raise RpcError("malformed_response", verb) from exc
+        except (ConnectionError, OSError) as exc:
+            raise RpcError("unavailable", verb) from exc
         finally:
             try:
                 writer.close()
@@ -245,9 +247,17 @@ class RpcClient:
             except (ConnectionError, OSError):
                 pass
 
-        if not response.get("ok"):
-            raise RpcError(response.get("error", "unknown"), response.get("detail", ""))
-        return response.get("result")
+        if not isinstance(response, dict) or type(response.get("ok")) is not bool:
+            raise RpcError("malformed_response", verb)
+        if response["ok"]:
+            if set(response) != {"ok", "result"}:
+                raise RpcError("malformed_response", verb)
+            return response["result"]
+        code, detail = response.get("error"), response.get("detail", "")
+        if (set(response) - {"ok", "error", "detail"} or not isinstance(code, str)
+                or not code or not isinstance(detail, str)):
+            raise RpcError("malformed_response", verb)
+        raise RpcError(code, detail)
 
 
 def socket_is_safely_permissioned(path: str | Path) -> bool:

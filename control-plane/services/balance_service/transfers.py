@@ -9,10 +9,10 @@ and started by nothing in this repository.
 
 Who decides what
 ----------------
-* Account & Authority decides identity, permission and limits. The caller
+* Account & Authority decides identity, permission and invocation limits. The caller
   presents a `balance_transfer` token (never a `balance_read` token); Auth's
-  `introspect` names the account and execution. Auth's transfer grant, with
-  an exact subunit limit, must have room for the amount.
+  `introspect` names the account and execution. A transfer requires a grant
+  for this account and asset.
 * This store decides funds. The payer wallet must be owned by that account
   (`owner_ref`); available funds must cover the amount; there is no
   overdraft, credit or minting. Money moves only through the existing hold
@@ -86,7 +86,9 @@ from common.dbutil import transaction, utc_now
 from common.sockrpc import CallContext, RpcError, RpcServer, UidPolicy
 from common.transfer_intent import InvalidIntent, intent_digest, normalize_intent
 
+from .auth_reply import matches_reply
 from .account_reads import check_caller_roles
+from .payer import available_in, verify_payer
 from .errors import (
     BalanceError,
     IdempotencyConflict,
@@ -104,9 +106,6 @@ log = logging.getLogger(__name__)
 #: Verbs of the transfer interface. Nothing else (no setup, issuance,
 #: compensation, raw hold/capture/void) is reachable through it.
 TRANSFER_VERBS = ("transfer_submit", "transfer_status", "transfer_cancel")
-
-#: System states in which a valid token may start or query a transfer.
-USABLE_STATES = frozenset({"ACTIVE", "THROTTLED"})
 
 #: Category of the hold, capture and void operations of a transfer.
 TRANSFER_CATEGORY = "transfer"
@@ -217,32 +216,8 @@ class BalanceTransfers:
 
     async def verify(self, token: object, source_ip: object) -> VerifiedPayer:
         self._require_enabled()
-        if not isinstance(token, str) or not token:
-            raise RpcError("unauthorized")
-        if source_ip is not None and not isinstance(source_ip, str):
-            raise RpcError("bad_request", "source_ip must be a string")
-        result = await self.authority.introspect(
-            token, capability=BALANCE_TRANSFER_CAPABILITY, source_ip=source_ip,
-        )
-        if not result.valid:
-            if result.reason == "auth_unavailable":
-                raise RpcError("auth_unavailable")
-            raise RpcError("unauthorized")
-        if (
-            result.capability != BALANCE_TRANSFER_CAPABILITY
-            or result.system_state not in USABLE_STATES
-        ):
-            raise RpcError("unauthorized")
-        account_id, execution_id, token_id = (
-            result.account_id, result.execution_id, result.token_id,
-        )
-        if not all(isinstance(v, str) and v for v in (account_id, execution_id, token_id)):
-            raise RpcError("unauthorized")
-        try:
-            TrustedCaller(account_id)
-        except InvalidRequest:
-            raise RpcError("unauthorized") from None
-        return VerifiedPayer(account_id, execution_id, token_id)
+        ids = await verify_payer(self.authority, BALANCE_TRANSFER_CAPABILITY, token, source_ip)
+        return VerifiedPayer(*ids)
 
     # -- durable records -------------------------------------------------------
 
@@ -300,32 +275,15 @@ class BalanceTransfers:
                     raise RpcError("conflict", "request_id was already used for another transfer")
                 return existing
 
-            def wallet(account_id: str) -> sqlite3.Row | None:
-                return conn.execute(
-                    "SELECT a.account_id, a.asset_code, a.kind, a.owner_ref, b.posted, b.held "
-                    "FROM accounts a JOIN balances b ON b.account_id = a.account_id "
-                    "WHERE a.account_id = ?",
-                    (account_id,),
-                ).fetchone()
-
-            source = wallet(intent["payer_account_id"])
-            if (
-                source is None
-                or source["kind"] != KIND_AGENT
-                or source["owner_ref"] != intent["account_id"]
-            ):
-                # Someone else's wallet and a missing one look the same.
-                raise RpcError("not_found")
-            if source["asset_code"] != intent["asset_code"]:
-                raise RpcError("bad_request", "the paying wallet holds another asset")
-            dest = wallet(intent["payee_account_id"])
-            if (
-                dest is None
-                or dest["kind"] != KIND_AGENT
-                or dest["asset_code"] != intent["asset_code"]
-            ):
+            available = available_in(conn, intent)
+            dest = conn.execute(
+                "SELECT a.kind, a.asset_code FROM accounts a JOIN balances b ON b.account_id = a.account_id "
+                "WHERE a.account_id = ?",
+                (intent["payee_account_id"],),
+            ).fetchone()
+            if dest is None or dest["kind"] != KIND_AGENT or dest["asset_code"] != intent["asset_code"]:
                 raise RpcError("invalid_recipient")
-            if intent["amount"] > source["posted"] - source["held"]:
+            if intent["amount"] > available:
                 # Not authoritative (the hold re-checks), but avoids
                 # reserving authority for a transfer that cannot be funded.
                 raise RpcError("insufficient_funds")
@@ -360,19 +318,10 @@ class BalanceTransfers:
                 row["request_id"], verb, exc.code,
             )
             return None
-        if not isinstance(result, dict) or result.get("outcome") not in AUTH_OUTCOMES:
-            log.error("transfer %s: malformed %s answer; state kept", row["request_id"], verb)
-            return None
-        reservation_id = result.get("reservation_id")
-        if (
-            row["reservation_id"] is not None
-            and reservation_id is not None
-            and reservation_id != row["reservation_id"]
-        ):
-            log.critical(
-                "transfer %s: Auth answered %s for another reservation; state kept",
-                row["request_id"], verb,
-            )
+        if not matches_reply(result, AUTH_OUTCOMES, row["reservation_id"], extra,
+                             flow="transfer", intent_digest=row["intent_digest"]):
+            log.error("transfers %s: malformed or mismatched %s reply; state kept",
+                      row["request_id"], verb)
             return None
         if result["outcome"] in ("conflict", "unknown"):
             log.critical(
@@ -431,7 +380,7 @@ class BalanceTransfers:
         Auth records initial denials durably, so it answers every request of
         one intent the same way and this should not happen; but an Auth that
         did not (earlier code) could leave a reservation nobody would ever
-        resolve, counting against the grant forever. Ask Auth to cancel it:
+        resolve. Ask Auth to cancel it:
         cancelling an unclaimed reservation only removes authority, is
         idempotent, and needs no funds here (there is no hold). A claim is
         impossible without a hold, and the record stays as it is. (After a
@@ -707,18 +656,15 @@ class BalanceTransfers:
         that Auth durably denied or cancelled, but never authorize anew.
 
         Bounded and fair: one pass examines at most `limit` requests, and
-        successive passes rotate through ALL unresolved requests in a fixed
-        order (created_at, account_id, request_id), resuming after where the
-        previous pass stopped and wrapping around. The position is durable
-        (`transfer_reconcile_cursor`), so a restart does not send the next
-        pass back to the oldest requests. With N unresolved requests, each
-        is examined at least once in every ceil(N / limit) consecutive
-        passes (N counted while it waits), however many older ones stay
-        unresolved: those never hold a newer request back."""
+        successive passes rotate through unresolved requests in insertion
+        order, resuming where the previous pass stopped. The cursor and
+        round boundary survive restarts. New arrivals join the next round.
+        A round starting with N pending requests needs at most
+        ceil(N / limit) full passes."""
         self._require_enabled()
         if type(limit) is not int or not 1 <= limit <= 10_000:
             raise ValueError("limit must be an integer from 1 to 10000")
-        keys = self._next_batch(limit)
+        keys = self.store._next_batch("transfer", limit)
         summary = {"examined": 0, "resolved": 0, "unresolved": 0}
         for key in keys:
             summary["examined"] += 1
@@ -733,52 +679,6 @@ class BalanceTransfers:
             )
             summary["resolved" if done else "unresolved"] += 1
         return summary
-
-    def _next_batch(self, limit: int) -> list[sqlite3.Row]:
-        """Select the next `limit` unresolved requests after the stored
-        cursor (wrapping to the start), and store the new cursor, in one
-        transaction. The cursor is advanced before anything is driven, so a
-        request that makes every pass fail cannot pin later passes on itself."""
-        unresolved = (
-            "(state NOT IN ('completed', 'cancelled', 'denied') "
-            "OR (state = 'completed' AND auth_finalized = 0))"
-        )
-        columns = "SELECT created_at, account_id, request_id FROM transfer_requests"
-        order = "ORDER BY created_at, account_id, request_id"
-        with transaction(self.store.db) as conn:
-            cursor = conn.execute(
-                "SELECT created_at, account_id, request_id FROM transfer_reconcile_cursor "
-                "WHERE singleton = 1"
-            ).fetchone()
-            if cursor is None:
-                keys = conn.execute(
-                    f"{columns} WHERE {unresolved} {order} LIMIT ?", (limit,),
-                ).fetchall()
-            else:
-                position = (cursor["created_at"], cursor["account_id"], cursor["request_id"])
-                keys = conn.execute(
-                    f"{columns} WHERE {unresolved} "
-                    f"AND (created_at, account_id, request_id) > (?, ?, ?) {order} LIMIT ?",
-                    (*position, limit),
-                ).fetchall()
-                if len(keys) < limit:
-                    # Wrap around: the start, up to and including the cursor.
-                    keys += conn.execute(
-                        f"{columns} WHERE {unresolved} "
-                        f"AND (created_at, account_id, request_id) <= (?, ?, ?) {order} LIMIT ?",
-                        (*position, limit - len(keys)),
-                    ).fetchall()
-            if keys:
-                last = keys[-1]
-                conn.execute(
-                    "INSERT INTO transfer_reconcile_cursor "
-                    "(singleton, created_at, account_id, request_id, updated_at) "
-                    "VALUES (1, ?, ?, ?, ?) ON CONFLICT(singleton) DO UPDATE SET "
-                    "created_at = excluded.created_at, account_id = excluded.account_id, "
-                    "request_id = excluded.request_id, updated_at = excluded.updated_at",
-                    (last["created_at"], last["account_id"], last["request_id"], utc_now()),
-                )
-        return keys
 
     def verify_transfers(self) -> dict[str, Any]:
         """Each transfer record matches the ledger: a completed transfer has

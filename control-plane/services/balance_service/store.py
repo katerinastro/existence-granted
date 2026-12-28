@@ -77,6 +77,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import secrets
 import sqlite3
@@ -91,6 +92,8 @@ from common.metered_incident_events import INCIDENT_EVENT_TYPES
 
 from . import outbox
 from .external_schema import (
+    _immutable,
+    _no_replace,
     EXTERNAL_FUNDING_PREFIX,
     EXTERNAL_INCOME_CATEGORY,
     EXTERNAL_REF_MAPPING,
@@ -108,7 +111,11 @@ from .external_schema import (
     verify_external_records,
 )
 from .metered_events import verify_incident_events
-from .metered_schema import METERED_SCHEMA_STATEMENTS, migrate_incidents_v6
+from .metered_schema import (
+    METERED_SCHEMA_STATEMENTS,
+    apply_metered_additions,
+    require_metered_format,
+)
 from .purchase_schema import PURCHASE_SCHEMA_STATEMENTS
 from .transfer_schema import RECONCILE_SCHEMA_STATEMENTS, TRANSFER_SCHEMA_STATEMENTS
 from .amounts import (
@@ -134,18 +141,31 @@ from .errors import (
     SupplyLimitExceeded,
 )
 
-#: 1: ledger, holds, outbox. 2: adds transfer_requests (transfer_schema.py).
-#: 3: adds transfer_reconcile_cursor (transfer_schema.py).
-#: 4: adds purchase_offers, purchase_requests and purchase_reconcile_cursor
-#: (purchase_schema.py).
-#: 5: adds metered_quotes, metered_requests, metered_incidents and
-#: metered_reconcile_cursor (metered_schema.py).
-#: 6: rebuilds metered_incidents (proposed vs committed charge, content-bound
-#: evidence) and writes their outbox events (metered_schema.py).
-#: 7: adds external receipt evidence: external_sources,
-#: external_channel_bindings, external_asset_mappings, external_receipts,
-#: external_observations and external_held_observations (external_schema.py).
 SCHEMA_VERSION = 7
+
+# The partial indexes and the selectors must agree, including outstanding
+# Auth acknowledgements for otherwise terminal requests.
+_PENDING = {
+    "transfer": "(state NOT IN ('completed', 'cancelled', 'denied') "
+                "OR (state = 'completed' AND auth_finalized = 0))",
+    "purchase": "(state NOT IN ('completed', 'failed', 'cancelled', 'denied') "
+                "OR (state IN ('completed', 'failed') AND auth_finalized = 0))",
+}
+
+
+def _ensure_batch_schema(conn: sqlite3.Connection) -> None:
+    for kind, pending in _PENDING.items():
+        # An existing current-format cursor has no frozen round yet.
+        table = f"{kind}_reconcile_cursor"
+        if not any(row[1] == "round_end" for row in conn.execute(f"PRAGMA table_info({table})")):
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN round_end "
+                         "INTEGER NOT NULL DEFAULT 0 CHECK (round_end >= 0)")
+        # As in metered recovery, equal partial-index keys are ordered by
+        # rowid. Both ends of a round can be sought in this one range.
+        conn.execute(f"DROP INDEX IF EXISTS ix_{kind}_pending")
+        conn.execute(f"CREATE INDEX IF NOT EXISTS ix_{kind}_pending_order "
+                     f"ON {kind}_requests({pending}) WHERE {pending} = 1")
+
 
 KIND_AGENT = "agent"
 KIND_SYSTEM = "system"
@@ -211,19 +231,6 @@ def _account_source_id(account_id: str) -> str:
 # --------------------------------------------------------------------------
 # Schema
 # --------------------------------------------------------------------------
-
-
-def _immutable(table: str) -> tuple[str, str]:
-    return (
-        f"""
-        CREATE TRIGGER IF NOT EXISTS {table}_no_update BEFORE UPDATE ON {table}
-        BEGIN SELECT RAISE(ABORT, '{table} rows are immutable'); END
-        """,
-        f"""
-        CREATE TRIGGER IF NOT EXISTS {table}_no_delete BEFORE DELETE ON {table}
-        BEGIN SELECT RAISE(ABORT, '{table} rows cannot be deleted'); END
-        """,
-    )
 
 
 SCHEMA_STATEMENTS: tuple[str, ...] = (
@@ -513,6 +520,10 @@ class BalanceStore:
         self.read_only = False
         self.db = connect(self.path)
         try:
+            # Capture the opened file for local Gateway pairing. A later
+            # pathname replacement must not retarget a live connection.
+            name = self.db.execute("PRAGMA database_list").fetchone()["file"]
+            self._opened_on = Path(name).stat() if name else None
             self._init_schema()
         except BaseException:
             self.db.close()
@@ -553,6 +564,7 @@ class BalanceStore:
             version = store.db.execute("PRAGMA user_version").fetchone()[0]
             if version != SCHEMA_VERSION:
                 raise SchemaError(f"unsupported balance schema version {version}")
+            require_metered_format(store.db)
         except BaseException:
             store.db.close()
             raise
@@ -568,54 +580,68 @@ class BalanceStore:
     def _init_schema(self) -> None:
         with transaction(self.db) as conn:
             version = conn.execute("PRAGMA user_version").fetchone()[0]
-            if version > SCHEMA_VERSION:
-                raise SchemaError(f"unsupported balance schema version {version}")
             if version == SCHEMA_VERSION:
-                # A version 7 database from an earlier build may keep older
-                # external guards: install the current ones (no write if
-                # current); refuse one storing a row below rowid 1.
+                require_metered_format(conn)
                 refresh_external_guards(conn)
+                apply_metered_additions(conn)
+                _ensure_batch_schema(conn)
                 return
-            if version == 0:
-                existing = conn.execute(
-                    "SELECT COUNT(*) FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'"
-                ).fetchone()[0]
-                if existing:
-                    raise SchemaError("unversioned database already contains objects")
-                for statement in SCHEMA_STATEMENTS + outbox.OUTBOX_SCHEMA_STATEMENTS:
-                    conn.execute(statement)
-            # Version 2 (additive): durable internal transfer requests. No
-            # existing row changes; version 1 data is kept as it is.
-            if version < 2:
-                for statement in TRANSFER_SCHEMA_STATEMENTS:
-                    conn.execute(statement)
-            # Version 3 (additive): the bounded reconciliation cursor.
-            if version < 3:
-                for statement in RECONCILE_SCHEMA_STATEMENTS:
-                    conn.execute(statement)
-            # Version 4 (additive): fixed-price purchases. No existing row
-            # changes. All of it commits with the version, or none of it.
-            if version < 4:
-                for statement in PURCHASE_SCHEMA_STATEMENTS:
-                    conn.execute(statement)
-            # Version 5 (additive): metered activity settlement. No existing
-            # row changes. All of it commits with the version, or none of it.
-            if version < 5:
-                for statement in METERED_SCHEMA_STATEMENTS:
-                    conn.execute(statement)
-            # Version 6: metered_incidents rebuilt in place (every row kept)
-            # and an outbox event for each existing incident. All of it
-            # commits with the version, or none of it.
-            if version < 6:
-                migrate_incidents_v6(conn)
-            # Version 7 (additive): external receipt evidence. No existing
-            # row changes. All of it commits with the version, or none of it.
-            # Operations up to now predate the reserved external vocabulary.
-            if version < 7:
-                for statement in EXTERNAL_SCHEMA_STATEMENTS:
-                    conn.execute(statement)
-                record_reservation_floor(conn, utc_now())
+            if version != 0:
+                raise SchemaError(f"unsupported balance schema version {version}")
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'").fetchone():
+                raise SchemaError("unversioned database already contains objects")
+            for statement in (SCHEMA_STATEMENTS + outbox.OUTBOX_SCHEMA_STATEMENTS
+                              + TRANSFER_SCHEMA_STATEMENTS + RECONCILE_SCHEMA_STATEMENTS
+                              + PURCHASE_SCHEMA_STATEMENTS + METERED_SCHEMA_STATEMENTS
+                              + EXTERNAL_SCHEMA_STATEMENTS):
+                conn.execute(statement)
+            _ensure_batch_schema(conn)
+            record_reservation_floor(conn, utc_now())
+            apply_metered_additions(conn)
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+    def _next_batch(self, kind: str, limit: int) -> list[sqlite3.Row]:
+        """Advance a finite round before driving any of the selected requests."""
+        if kind not in _PENDING:
+            raise ValueError("unknown request type")
+        with transaction(self.db) as conn:
+            # Resolve the saved identity even if the request has since settled.
+            cursor = conn.execute(
+                f"SELECT r.rowid AS pos, c.round_end FROM {kind}_reconcile_cursor c "
+                f"JOIN {kind}_requests r USING (account_id, request_id) WHERE c.singleton = 1"
+            ).fetchone()
+
+            def batch(after: int, through: int, count: int) -> list[sqlite3.Row]:
+                return conn.execute(
+                    "SELECT created_at, account_id, request_id, rowid AS pos "
+                    f"FROM {kind}_requests INDEXED BY ix_{kind}_pending_order "
+                    f"WHERE {_PENDING[kind]} = 1 AND rowid > ? AND rowid <= ? "
+                    "ORDER BY rowid LIMIT ?", (after, through, count),
+                ).fetchall()
+
+            end = cursor["round_end"] if cursor else 0
+            keys = batch(cursor["pos"], end, limit) if end else []
+            if len(keys) < limit:
+                # Requests are append-only. Freeze the next round and stop
+                # before any request already returned from the previous one.
+                last = conn.execute(
+                    f"SELECT COALESCE(MAX(rowid), 0) FROM {kind}_requests"
+                ).fetchone()[0]
+                prefix = batch(0, keys[0]["pos"] - 1 if keys else last, limit - len(keys))
+                if prefix:
+                    end = last
+                    keys.extend(prefix)
+            if keys:
+                conn.execute(
+                    f"INSERT INTO {kind}_reconcile_cursor "
+                    "(singleton, created_at, account_id, request_id, updated_at, round_end) "
+                    "VALUES (1, ?, ?, ?, ?, ?) ON CONFLICT(singleton) DO UPDATE SET "
+                    "created_at = excluded.created_at, account_id = excluded.account_id, "
+                    "request_id = excluded.request_id, updated_at = excluded.updated_at, "
+                    "round_end = excluded.round_end",
+                    (*keys[-1][:3], utc_now(), end),
+                )
+        return keys
 
     # -- lookups -------------------------------------------------------------
 
@@ -648,6 +674,36 @@ class BalanceStore:
         return account["posted"] - account["held"]
 
     # -- setup ---------------------------------------------------------------
+
+    def provision_gateway_ledger(self, caller: TrustedCaller) -> str:
+        """Explicit setup on the approved local ledger. Retain the returned
+        pin in trusted configuration across restarts. Never call on attach."""
+        self._require_writable()
+        _require(caller, CAP_SETUP)
+        with transaction(self.db) as conn:
+            conn.execute("CREATE TABLE IF NOT EXISTS gateway_ledger ("
+                         "singleton INTEGER PRIMARY KEY CHECK(singleton = 1), "
+                         "pin TEXT NOT NULL)")
+            for sql in (*_immutable("gateway_ledger"), *_no_replace("gateway_ledger", "1")):
+                conn.execute(sql)
+            if not conn.execute("SELECT 1 FROM gateway_ledger").fetchone():
+                conn.execute("INSERT INTO gateway_ledger VALUES (1, ?)",
+                             (f"{secrets.token_hex(16)}:{self._ledger_file()}",))
+            return self.gateway_ledger_pin()
+
+    def _ledger_file(self) -> str:
+        self._require_writable()
+        opened = self._opened_on
+        if opened is None or not os.path.samestat(self.path.stat(), opened):
+            raise SchemaError("Gateway needs the original local Balance ledger")
+        return f"{opened.st_dev}:{opened.st_ino}"
+
+    def gateway_ledger_pin(self) -> str:
+        """A file copy inherits the nonce, but must never inherit authority."""
+        row = self.db.execute("SELECT pin FROM gateway_ledger WHERE singleton = 1").fetchone()
+        if row is None or not row[0].endswith(":" + self._ledger_file()):
+            raise SchemaError("unprovisioned or copied Balance ledger")
+        return row[0]
 
     def define_asset(
         self,

@@ -1333,23 +1333,18 @@ def test_gap_records_cannot_be_changed_or_deleted(store):
     assert gap_rows(store.db) == [gap]
 
 
-def test_version_6_database_gains_the_gap_table(store, config):
+@pytest.mark.parametrize("version", [1, 2, 3, 4, 5, 6])
+def test_old_auth_cannot_start_without_audit_protection(store, config, version):
     with transaction(store.db) as conn:
         conn.execute("DROP TRIGGER audit_gaps_immutable")
         conn.execute("DROP TRIGGER audit_gaps_no_delete")
         conn.execute("DROP TABLE audit_gaps")
-        conn.execute("PRAGMA user_version = 6")
-    store.db.close()
-
-    reopened = AuthStore(
-        config.paths.auth_db, limits=limits_from_config(config.raw), config_raw=config.raw,
-    )
-    try:
-        assert reopened.db.execute("PRAGMA user_version").fetchone()[0] == 7
-        assert gap_rows(reopened.db) == []
-        assert OutboxRelay(reopened.db, None).status()["degraded"] is False
-    finally:
-        reopened.db.close()
+        conn.execute(f"PRAGMA user_version = {version}")
+    before = list(store.db.iterdump())
+    with pytest.raises(RuntimeError, match="Unsupported auth database schema"):
+        AuthStore(config.paths.auth_db, limits=limits_from_config(config.raw), config_raw=config.raw)
+    assert store.db.execute("PRAGMA user_version").fetchone()[0] == version
+    assert list(store.db.iterdump()) == before
 
 
 async def test_concurrent_requests_during_enqueue_failure(stack):
