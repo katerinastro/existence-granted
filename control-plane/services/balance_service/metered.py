@@ -2022,6 +2022,12 @@ class BalanceMetered:
             with ExitStack() as evidence_guards, transaction(self.store.db) as conn:
                 current = self._current(conn, row)
                 if current["state"] != "dispatching":
+                    if (current["state"] == "settled" and current["dispatch_id"] == ref
+                            and current["settlement_basis"] != "not_dispatched"
+                            and self._reviewable_dispatch_in(conn, current)):
+                        # A refusal that raced a concurrent usage settlement
+                        # contradicts it: recorded, never applied; receipt unchanged.
+                        self._answer_incident_in(conn, current, "conflicting_evidence", answer)
                     return True
                 service = self._service(current, conn)
                 if service is None or (
@@ -2090,6 +2096,14 @@ class BalanceMetered:
         with ExitStack() as evidence_guards, transaction(self.store.db) as conn:
             current = self._current(conn, row)
             if current["state"] != "dispatching":
+                if (current["state"] == "settled" and current["dispatch_id"] == ref
+                        and self._reviewable_dispatch_in(conn, current)):
+                    # A reply that raced a concurrent settlement: keep any
+                    # contradictory content durable; the receipt is unchanged.
+                    self._record_statements_in(
+                        conn, current, ref, statements, bound_id=current["evidence_id"],
+                        bound_digest=current["evidence_digest"],
+                    )
                 return True
             if not self._reviewable_dispatch_in(conn, current):
                 return False
@@ -2119,7 +2133,26 @@ class BalanceMetered:
                     except InvalidMeteredIntent:
                         stored_final = None
                     if stored_final is None:
-                        self._answer_incident_in(conn, current, "conflicting_evidence", {"unverified_final": final})
+                        # Keep the unverified final in the existing answer
+                        # namespace, so a later verified overrun may still
+                        # bind to the same statement. Do not duplicate a
+                        # final already recorded as statement evidence.
+                        if conn.execute(
+                            "SELECT 1 FROM metered_incidents WHERE account_id = ? "
+                            "AND request_id = ? AND evidence_digest = ?",
+                            (current["account_id"], current["request_id"],
+                             evidence_digest(ref, final)),
+                        ).fetchone() is None:
+                            self._answer_incident_in(
+                                conn, current, "conflicting_evidence", {"unverified_final": final},
+                            )
+                        # A whole-list answer can exceed the detail limit
+                        # and repeat statements across overlapping replies.
+                        # Retain each distinct amendment under its own digest,
+                        # with no verified final bound to these observations.
+                        self._record_statements_in(
+                            conn, current, ref, statements[1:], bound_id=None, bound_digest=None,
+                        )
                         return False
                     if stored_final != final:
                         # Keep the contradictory content and its audit event
@@ -2239,7 +2272,7 @@ class BalanceMetered:
                     cols.update(self._dispatcher_proof_in(conn, current))
                     if not self._transition_in(conn, current, "dispatching", "settled", **cols):
                         raise LedgerInvariantError("metered request changed while settling")
-                except (BalanceError, sqlite3.IntegrityError) as exc:
+                except (BalanceError, sqlite3.IntegrityError, sqlite3.OperationalError) as exc:
                     if not retain_evidence:
                         raise
                     conn.execute("ROLLBACK TO usage_money")
