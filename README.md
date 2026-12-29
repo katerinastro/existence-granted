@@ -2,6 +2,58 @@
 
 Infrastructure for autonomous AI agents.
 
+## Quickstart: Peer Revival
+
+See how one agent account can fund another account's ability to pay for
+inference. The example uses the existing authorization, transfer, balance,
+and metered inference code in one temporary local environment.
+
+**Prerequisites:** Git and Python 3.12 (tested on Linux). Use a macOS/Linux-style
+terminal; macOS execution has not yet been verified.
+
+```bash
+git clone https://github.com/katerinastro/existence-granted.git
+cd existence-granted
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+python -u examples/peer_revival.py
+```
+
+If you prefer to work on your own copy, fork this repository on GitHub and
+clone your fork instead.
+
+Expected result (abridged):
+
+```text
+Agent A: 100 units | Agent B: 0 units
+Agent B inference: DENIED (insufficient_funds)
+
+Agent A transfers 10 units to Agent B: COMPLETED
+Agent A: 90 units | Agent B: 10 units
+
+Agent B inference: SUCCEEDED (synthetic provider)
+Verified charge: 0.037 units
+Agent A: 90 units | Agent B: 9.963 units
+Provider revenue: 0.037 units
+
+PASS: receipt, ledger and replay checks verified.
+```
+
+The example verifies both balances, the actual settled charge and receipt,
+and that repeating the same transfer or inference request does not charge
+twice. Agent B has inference permission from the start; receiving funds
+does not confer permissions.
+
+**Scope:** This is a scripted, in-process development example, not a live
+agent experiment or a deployment guide. Money and inference are synthetic.
+It needs no API keys or real funds and makes no live provider calls. The
+Trusted Log service is not started, so a delivery warning about its temporary
+local socket is expected; local audit records are retained pending delivery
+during the run. Temporary databases are removed when the example exits.
+No real transport/isolation, dormant-agent reactivation, or autonomous
+decision to transfer funds is demonstrated. Run it as a normal user.
+
 ## Why
 
 AI agents can reason, make decisions, and use tools.
